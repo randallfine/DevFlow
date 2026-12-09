@@ -4,7 +4,7 @@ namespace DevFlow.Protocol;
 
 internal static class ApprovalGate
 {
-    public static VerifiedTask Verify(byte[] bytes, OwnerFiles local, DateTimeOffset now)
+    public static VerifiedTask Verify(byte[] bytes, OwnerFiles local, DateTimeOffset now, string? ownerKeySha256 = null)
     {
         var task = ProtocolJson.Read<TaskEnvelope>(bytes);
         Contract.Validate(task);
@@ -14,6 +14,9 @@ internal static class ApprovalGate
             Contract.ValidAlias(policy.ApprovalId) && Contract.ValidDigest(policy.Digest) &&
             Contract.ValidEffects(policy.AllowedEffects) && Contract.Unique(policy.RevokedApprovalIds, Contract.ValidAlias) &&
             !string.IsNullOrWhiteSpace(policy.PublicKeyPem), "invalid-owner-policy");
+        if (ownerKeySha256 is not null)
+            Contract.Require(ProtocolJson.Digest(System.Text.Encoding.UTF8.GetBytes(policy.PublicKeyPem)) == ownerKeySha256,
+                "owner-key-pin-mismatch");
         Contract.Require(policy.TaskId == task.TaskId && policy.Revision == task.Revision &&
             policy.Repository == task.Repository && policy.Commit == task.Commit && policy.Digest == digest,
             "inactive-or-edited-task");
@@ -30,14 +33,15 @@ internal static class ApprovalGate
         return new(task, digest, policy.Mode);
     }
 
-    public static void VerifyInputs(VerifiedTask verified, OwnerFiles local)
+    public static string? VerifyInputs(VerifiedTask verified, OwnerFiles local)
     {
         if (verified.Envelope.RequiredInputs.Length == 0)
-            return;
+            return null;
 
         try
         {
-            var receipt = ProtocolJson.Read<InputReceipt>(local.Read("receipt.json"));
+            var receiptBytes = local.Read("receipt.json");
+            var receipt = ProtocolJson.Read<InputReceipt>(receiptBytes);
             var task = verified.Envelope;
             Contract.Require(receipt.Version == 1 && receipt.TaskId == task.TaskId &&
                 receipt.Revision == task.Revision && receipt.Digest == verified.Digest &&
@@ -49,6 +53,7 @@ internal static class ApprovalGate
                 Contract.SameSet(aliases, task.RequiredInputs), "receipt-mismatched");
             foreach (var entry in receipt.Inputs)
                 Contract.Require(local.InputDigest(entry.Alias) == entry.Sha256, "input-digest-mismatch");
+            return ProtocolJson.Digest(receiptBytes);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {

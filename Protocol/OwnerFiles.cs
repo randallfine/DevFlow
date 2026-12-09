@@ -31,6 +31,27 @@ internal sealed class OwnerFiles
         return ReadDocument(path);
     }
 
+    public string StatePath(string name)
+    {
+        Contract.Require(name is "dispatcher.db" or "dispatch.lock" or "dispatcher.db-journal" or "dispatcher.db-wal" or "dispatcher.db-shm", "invalid-state-file");
+        var path = Path.Combine(root, name);
+        // Reject links even if their target is missing.
+        if (new FileInfo(path).LinkTarget != null || File.Exists(path) || Directory.Exists(path))
+            RequirePrivate(path, directory: false);
+        return path;
+    }
+
+    public FileStream OpenStateFile(string name, FileShare share)
+    {
+        if (OperatingSystem.IsWindows())
+            throw new ProtocolException("owner-storage-platform-unsupported");
+        return new FileStream(StatePath(name), new FileStreamOptions
+        {
+            Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = share,
+            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+        });
+    }
+
     public string InputDigest(string alias)
     {
         Contract.Require(Contract.ValidAlias(alias), "invalid-input-alias");

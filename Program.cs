@@ -1,4 +1,5 @@
-﻿using DevFlow.Protocol;
+﻿using DevFlow.Dispatcher;
+using DevFlow.Protocol;
 using System;
 using System.IO;
 using System.Linq;
@@ -12,6 +13,12 @@ if (args.Length == 0)
 }
 
 var command = args[0].ToLowerInvariant();
+
+if (command == "dispatch")
+{
+    Environment.ExitCode = DispatchCli.Run(args[1..], Console.Out);
+    return;
+}
 
 if (command == "protocol")
 {
@@ -50,6 +57,7 @@ static void PrintUsage()
     Console.WriteLine("  devflow init");
     Console.WriteLine("  devflow task \"Task title\"");
     Console.WriteLine("  devflow protocol demo");
+    Console.WriteLine("  devflow dispatch");
     Console.WriteLine("  devflow protocol validate <envelope.json> <local-owner-directory>");
     Console.WriteLine();
     Console.WriteLine("Commands:");

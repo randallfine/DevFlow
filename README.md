@@ -18,3 +18,5 @@ dotnet run --no-build -- protocol demo
 - `protocol evidence <report.json>` validates the public synthetic report against its fixed allowlist.
 
 See the [Phase 1 protocol](docs/protocol.md) for the contract, exact-issue retrieval, protected approval and receipt procedure, and the synthetic QA walkthrough.
+
+The [manual dispatcher](docs/dispatcher.md) adds exact live retrieval, a no-write dry run, SQLite-backed claims, and a fake-only run-once command. See the dispatcher guide for protected setup and recovery before using it.
