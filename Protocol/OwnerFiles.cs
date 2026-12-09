@@ -1,0 +1,65 @@
+using System.Security.Cryptography;
+
+namespace DevFlow.Protocol;
+
+internal sealed class OwnerFiles
+{
+    private const UnixFileMode Shared = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+        UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+    private readonly string root;
+
+    public OwnerFiles(string directory)
+    {
+        if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux())
+            throw new ProtocolException("owner-storage-platform-unsupported");
+
+        Contract.Require(Path.IsPathFullyQualified(directory), "owner-storage-must-be-absolute");
+        root = Path.GetFullPath(directory);
+        for (DirectoryInfo? ancestor = new(root); ancestor is not null; ancestor = ancestor.Parent)
+        {
+            Contract.Require(ancestor.Exists && ancestor.LinkTarget is null, "unsafe-owner-storage-path");
+            var git = Path.Combine(ancestor.FullName, ".git");
+            Contract.Require(!Directory.Exists(git) && !File.Exists(git), "owner-storage-in-checkout");
+        }
+        RequirePrivate(root, directory: true);
+    }
+
+    public byte[] Read(string name)
+    {
+        var path = Path.Combine(root, name);
+        RequirePrivate(path, directory: false);
+        return ReadDocument(path);
+    }
+
+    public string InputDigest(string alias)
+    {
+        Contract.Require(Contract.ValidAlias(alias), "invalid-input-alias");
+        var inputs = Path.Combine(root, "inputs");
+        RequirePrivate(inputs, directory: true);
+        var file = Path.Combine(inputs, alias);
+        RequirePrivate(file, directory: false);
+        using var stream = File.OpenRead(file);
+        return Convert.ToHexStringLower(SHA256.HashData(stream));
+    }
+
+    public static byte[] ReadDocument(string path)
+    {
+        using var file = File.OpenRead(path);
+        Contract.Require(file.Length is > 0 and <= ProtocolJson.MaxDocumentBytes, "invalid-document-size");
+        var bytes = new byte[(int)file.Length];
+        file.ReadExactly(bytes);
+        Contract.Require(file.ReadByte() < 0, "document-changed");
+        return bytes;
+    }
+
+    private static void RequirePrivate(string path, bool directory)
+    {
+        if (OperatingSystem.IsWindows())
+            throw new ProtocolException("owner-storage-platform-unsupported");
+        var attributes = File.GetAttributes(path);
+        Contract.Require(!attributes.HasFlag(FileAttributes.ReparsePoint) &&
+            !attributes.HasFlag(FileAttributes.Device) &&
+            attributes.HasFlag(FileAttributes.Directory) == directory, "unsafe-owner-storage-path");
+        Contract.Require((File.GetUnixFileMode(path) & Shared) == 0, "owner-storage-not-private");
+    }
+}

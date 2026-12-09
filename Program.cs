@@ -1,4 +1,5 @@
-﻿using System;
+﻿using DevFlow.Protocol;
+using System;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -11,6 +12,12 @@ if (args.Length == 0)
 }
 
 var command = args[0].ToLowerInvariant();
+
+if (command == "protocol")
+{
+    Environment.ExitCode = ProtocolCli.Run(args[1..], Console.Out);
+    return;
+}
 
 if (command == "init")
 {
@@ -42,6 +49,8 @@ static void PrintUsage()
     Console.WriteLine("Usage:");
     Console.WriteLine("  devflow init");
     Console.WriteLine("  devflow task \"Task title\"");
+    Console.WriteLine("  devflow protocol demo");
+    Console.WriteLine("  devflow protocol validate <envelope.json> <local-owner-directory>");
     Console.WriteLine();
     Console.WriteLine("Commands:");
     Console.WriteLine("  init      Initialize the DevFlow workspace");
@@ -79,6 +88,7 @@ static Task CreateTaskAsync(string title)
 
     var datePrefix = DateTime.UtcNow.ToString("yyyy-MM-dd");
         var slug = ToSlug(title);
+    var taskDirectory = Path.Combine("docs", "ai", $"{datePrefix}-{slug}");
 
     if (Directory.Exists(taskDirectory))
     {

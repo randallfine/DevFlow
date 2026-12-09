@@ -1,17 +1,20 @@
 # DevFlow
 
-DevFlow is a .NET 10 console app for managing AI-driven development workflow tasks.
+DevFlow is a .NET 10 console app for preparing development tasks and validating a human-approved handoff. The protocol validates local inputs and the approved revision. The demo uses a synthetic in-memory runner.
 
 ## Commands
 
-- `devflow init` - creates `AGENTS.md` and `/docs/ai/_templates/`
-- `devflow task "<title>"` - creates a dated AI task folder with standard template files
-
-## Getting started
-
-Use the local .NET SDK in the repository:
-
-```bash
-export PATH="$PWD/../.dotnet:$PATH"
-dotnet run -- init
+```sh
+dotnet build
+dotnet test --no-build
+dotnet run --no-build -- init
+dotnet run --no-build -- task "Synthetic task"
+dotnet run --no-build -- protocol demo
 ```
+
+- `init` creates `AGENTS.md` if missing and ensures `docs/ai/_templates/` exists.
+- `task` creates a dated folder with five task templates under `docs/ai/`.
+- `protocol validate <envelope.json> <local-owner-directory>` validates an exact approved task and local input receipt. Run owner-mode validation from the target GitHub checkout. The command exits at validation.
+- `protocol evidence <report.json>` validates the public synthetic report against its fixed allowlist.
+
+See the [Phase 1 protocol](docs/protocol.md) for the contract, exact-issue retrieval, protected approval and receipt procedure, and the synthetic QA walkthrough.
