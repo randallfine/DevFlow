@@ -24,13 +24,13 @@ internal static class ApprovalGate
         Contract.Require(task.AllowedEffects.All(policy.AllowedEffects.Contains), "effect-not-allowed");
 
         var signed = ProtocolJson.Read<SignedApproval>(local.Read("approval.json"));
-        var claims = ReadSignedClaims(signed, policy.PublicKeyPem);
+        var claims = ReadSigned<ApprovalClaims>(signed, policy.PublicKeyPem);
         Contract.Require(claims.Version == 1 && claims.Decision == "approved" && claims.Mode == policy.Mode &&
             claims.ApprovalId == policy.ApprovalId && claims.TaskId == task.TaskId && claims.Revision == task.Revision &&
             claims.Repository == task.Repository && claims.Commit == task.Commit && claims.Digest == digest &&
             Contract.ValidEffects(claims.AllowedEffects) && Contract.SameSet(claims.AllowedEffects, task.AllowedEffects) &&
             claims.ExpiresAt > now, "approval-not-current");
-        return new(task, digest, policy.Mode);
+        return new(task, digest, policy.Mode, claims, policy.PublicKeyPem);
     }
 
     public static string? VerifyInputs(VerifiedTask verified, OwnerFiles local)
@@ -61,7 +61,7 @@ internal static class ApprovalGate
         }
     }
 
-    private static ApprovalClaims ReadSignedClaims(SignedApproval approval, string publicKey)
+    internal static T ReadSigned<T>(SignedApproval approval, string publicKey)
     {
         try
         {
@@ -74,7 +74,7 @@ internal static class ApprovalGate
             key.ImportFromPem(pem);
             Contract.Require(key.ExportParameters(false).Curve.Oid.Value == ECCurve.NamedCurves.nistP256.Oid.Value &&
                 key.VerifyData(claims, signature, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence), "invalid-owner-signature");
-            return ProtocolJson.Read<ApprovalClaims>(claims);
+            return ProtocolJson.Read<T>(claims);
         }
         catch (Exception error) when (error is FormatException or ArgumentException or CryptographicException)
         {

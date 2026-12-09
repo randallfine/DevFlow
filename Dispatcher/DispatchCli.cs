@@ -13,6 +13,9 @@ internal static class DispatchCli
         {
             switch (args)
             {
+                case ["codex-readiness"]:
+                    output.WriteLine(Encoding.UTF8.GetString(ProtocolJson.Write(CodexReadiness.Inspect())));
+                    return 1;
                 case ["retrieve", var location]:
                     var source = new GitHubIssueSource();
                     var settings = DispatchSettings.Read(new(location));
@@ -30,7 +33,8 @@ internal static class DispatchCli
                 case ["evidence", var location, var fence]:
                     return PreviewEvidence(new(location), ParseFence(fence), output);
                 default:
-                    output.WriteLine("usage: dispatch retrieve <owner-directory>");
+                    output.WriteLine("usage: dispatch codex-readiness");
+                    output.WriteLine("       dispatch retrieve <owner-directory>");
                     output.WriteLine("       dispatch run|dry-run <owner-directory> <detached-worktree>");
                     output.WriteLine("       dispatch status <owner-directory> [fence]");
                     output.WriteLine("       dispatch recover <owner-directory> <fence> acknowledge-no-retry");
@@ -66,7 +70,16 @@ internal static class DispatchCli
             return 0;
         }
 
-        var result = service.RunOnce();
+        using var cancelled = new CancellationTokenSource();
+        ConsoleCancelEventHandler handler = (_, args) =>
+        {
+            args.Cancel = true;
+            cancelled.Cancel();
+        };
+        DispatchResult result;
+        Console.CancelKeyPress += handler;
+        try { result = service.RunOnceAsync(cancelled.Token).GetAwaiter().GetResult(); }
+        finally { Console.CancelKeyPress -= handler; }
         WriteResult(output, result);
         return result.Status == "qa-ready" ? 0 : 1;
     }
@@ -102,8 +115,7 @@ internal static class DispatchCli
     {
         using var store = new DispatchStore(files, create: false, readOnly: true);
         var evidence = store.ReadEvidence(fence) ?? throw new ProtocolException("evidence-not-found");
-        var safe = DispatchEvidence.Validate(evidence.Body);
-        output.WriteLine(Encoding.UTF8.GetString(ProtocolJson.Write(safe)));
+        output.WriteLine(Encoding.UTF8.GetString(OutboxEvidence.Normalize(evidence.Body)));
         return 0;
     }
 

@@ -47,10 +47,12 @@ internal sealed class SyntheticFixture : IDisposable
         Sign(Claims);
     }
 
-    public void Sign(ApprovalClaims claims)
+    public void Sign(ApprovalClaims claims) => SignAdditional("approval.json", claims);
+
+    internal void SignAdditional<T>(string name, T claims)
     {
         var bytes = ProtocolJson.Write(claims);
-        Write("approval.json", new SignedApproval(Convert.ToBase64String(bytes),
+        Write(name, new SignedApproval(Convert.ToBase64String(bytes),
             Convert.ToBase64String(signer.SignData(bytes, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence))));
     }
 

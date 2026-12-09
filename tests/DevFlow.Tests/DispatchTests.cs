@@ -25,10 +25,10 @@ internal sealed class FixtureExecutor(Func<ExecutionResult>? execute = null) : I
 {
     public ExecutorCapability Capability => new FakeExecutor().Capability;
     public int Calls { get; private set; }
-    public ExecutionResult Execute()
+    public Task<ExecutionResult> ExecuteAsync(ApprovedReview? review, CancellationToken token)
     {
         Calls++;
-        return execute is null ? new FakeExecutor().Execute() : execute();
+        return execute is null ? new FakeExecutor().ExecuteAsync(review, token) : Task.Run(execute, token);
     }
 }
 

@@ -22,7 +22,7 @@ internal sealed record ApprovalClaims(
 
 internal sealed record InputReceipt(int Version, string TaskId, int Revision, string Digest, InputEntry[] Inputs);
 internal sealed record InputEntry(string Alias, string Sha256);
-internal sealed record VerifiedTask(TaskEnvelope Envelope, string Digest, string Mode)
+internal sealed record VerifiedTask(TaskEnvelope Envelope, string Digest, string Mode, ApprovalClaims Approval, string PublicKeyPem)
 {
     public string ExecutionKey => $"{Envelope.Repository}/{Envelope.TaskId}/{Envelope.Revision}/{Digest}";
 }
@@ -58,7 +58,7 @@ internal static class ProtocolJson
         }
     }
 
-    private static void CheckProperties(JsonElement element)
+    internal static void CheckProperties(JsonElement element)
     {
         if (element.ValueKind == JsonValueKind.Object)
         {
@@ -80,7 +80,7 @@ internal static class ProtocolJson
 
 internal static partial class Contract
 {
-    private static readonly string[] Effects = ["inspect-input", "prepare-qa-evidence", "simulate-work"];
+    private static readonly string[] Effects = ["inspect-input", "prepare-qa-evidence", "simulate-work", "codex-read-review"];
 
     public static void Validate(TaskEnvelope task)
     {

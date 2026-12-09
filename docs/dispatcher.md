@@ -87,3 +87,5 @@ dotnet test --no-build --filter FullyQualifiedName~ProcessDispatchTests --logger
 ```
 
 The subprocess tests use synthetic approvals and a fixture source. They demonstrate lock contention for the same and a different task, worker termination and explicit no-retry recovery. Those tests are distinct from a live GitHub retrieval and an independently owner-signed run.
+
+For async execution, the running fence receives transactional heartbeat renewals while the explicit command is active. The executor has a bounded relative deadline and receives cancellation, including from Ctrl+C. A stale fence cannot renew or complete. An uncertain attempt blocks further work until reviewed and explicitly abandoned. See [Codex readiness](codex-readiness.md) for the mock adapter and live admission limits.

@@ -20,3 +20,5 @@ dotnet run --no-build -- protocol demo
 See the [Phase 1 protocol](docs/protocol.md) for the contract, exact-issue retrieval, protected approval and receipt procedure, and the synthetic QA walkthrough.
 
 The [manual dispatcher](docs/dispatcher.md) adds exact live retrieval, a no-write dry run, SQLite-backed claims, and a fake-only run-once command. See the dispatcher guide for protected setup and recovery before using it.
+
+The [Codex readiness and mock adapter guide](docs/codex-readiness.md) explains the separate review authorization, subprocess tests, and blocked live admission.

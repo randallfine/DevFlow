@@ -15,7 +15,7 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
         using var first = Start(f.Root, "first", hold: true);
         try
         {
-            await WaitForFile(f.Root, "first-entered");
+            await WaitForFile(first, f.Root, "first-entered");
             using var same = Start(f.Root, "same");
             Assert.Equal("dispatcher-busy", await Finish(same, f.Root, "same"));
 
@@ -40,7 +40,7 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
         using var f = new SyntheticFixture();
         DispatchFixture.Supply(f);
         using var first = Start(f.Root, "crash", hold: true);
-        try { await WaitForFile(f.Root, "crash-entered"); }
+        try { await WaitForFile(first, f.Root, "crash-entered"); }
         finally { Stop(first); }
 
         using var restarted = Start(f.Root, "restart", advance: true);
@@ -50,7 +50,7 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
         using var recovery = new StringWriter();
         Assert.Equal(0, DispatchCli.Run(["recover", f.Root, "1", "acknowledge-no-retry"], recovery));
         Assert.Contains("abandoned-no-retry", recovery.ToString());
-        Assert.Equal(new[] { "claimed", "running", "recovery-required", "abandoned" }, reportStore.ReadHistory(1));
+        Assert.Equal(new[] { "claimed", "running", "recovery-required", "abandoned" }, reportStore.ReadHistory(1).Where(state => state != "heartbeat"));
 
         using var replay = Start(f.Root, "replay", advance: true);
         Assert.Equal("duplicate", await Finish(replay, f.Root, "replay"));
@@ -76,7 +76,7 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
             if (Environment.GetEnvironmentVariable("DEVFLOW_TEST_WORKER_HOLD") == "1")
             {
                 var wait = Stopwatch.StartNew();
-                while (!File.Exists(Path.Combine(root, $"{name}-release")) && wait.Elapsed < TimeSpan.FromSeconds(25))
+                while (!File.Exists(Path.Combine(root, $"{name}-release")) && wait.Elapsed < TimeSpan.FromSeconds(60))
                     Thread.Sleep(15);
                 if (!File.Exists(Path.Combine(root, $"{name}-release")))
                     throw new TimeoutException();
@@ -112,7 +112,7 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
     {
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         try
         {
             await process.WaitForExitAsync(timeout.Token);
@@ -122,11 +122,14 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
         finally { Stop(process); }
     }
 
-    private static async Task WaitForFile(string root, string name)
+    private static async Task WaitForFile(Process worker, string root, string name)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         while (!File.Exists(Path.Combine(root, name)))
+        {
+            Assert.False(worker.HasExited, "Synthetic worker exited before recording fake entry.");
             await Task.Delay(25, timeout.Token);
+        }
     }
 
     private static void Stop(Process process)

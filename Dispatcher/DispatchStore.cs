@@ -23,10 +23,11 @@ internal sealed record OutboxEntry(string Id, byte[] Body);
 internal interface IDispatchStore
 {
     DispatchResult Claim(DispatchIdentity task, DateTimeOffset now, TimeSpan lease);
-    bool Start(long fence, DateTimeOffset now);
+    bool Start(long fence, DateTimeOffset now, TimeSpan? lease = null);
+    bool Renew(long fence, DateTimeOffset now, TimeSpan lease);
     void CancelBeforeStart(long fence, DateTimeOffset now);
     bool Complete(long fence, DateTimeOffset now, byte[] evidence);
-    void RequireRecovery(long fence, DateTimeOffset now);
+    void RequireRecovery(long fence, DateTimeOffset now, byte[]? evidence = null);
 }
 
 internal sealed class DispatchStore : IDispatchStore, IDisposable
@@ -134,32 +135,70 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         return new("claimed", fence);
     }
 
-    public bool Start(long fence, DateTimeOffset now) =>
-        Change(fence, now, "claimed", "running");
+    public bool Start(long fence, DateTimeOffset now, TimeSpan? lease = null)
+    {
+        using var transaction = db.BeginTransaction(deferred: false);
+        Expire(transaction, now);
+        var started = Update(transaction, fence, "claimed", "running", now);
+        if (started && lease is { } window)
+            SetDeadline(transaction, fence, now.Add(window), replace: true);
+        transaction.Commit();
+        return started;
+    }
+
+    public bool Renew(long fence, DateTimeOffset now, TimeSpan lease)
+    {
+        using var transaction = db.BeginTransaction(deferred: false);
+        Expire(transaction, now);
+        var renewed = SetDeadline(transaction, fence, now.Add(lease), replace: false);
+        if (renewed)
+            Record(transaction, fence, "heartbeat", now);
+        transaction.Commit();
+        return renewed;
+    }
+
+    private bool SetDeadline(SqliteTransaction transaction, long fence, DateTimeOffset expiry, bool replace)
+    {
+        using var update = Command(transaction, """
+            UPDATE attempts SET deadline = CASE WHEN $replace THEN $deadline ELSE max(deadline, $deadline) END
+            WHERE fence = $fence AND state = 'running';
+            """, ("$fence", fence), ("$deadline", expiry.ToUnixTimeMilliseconds()), ("$replace", replace));
+        return update.ExecuteNonQuery() == 1;
+    }
 
     public void CancelBeforeStart(long fence, DateTimeOffset now) =>
         Change(fence, now, "claimed", "abandoned");
 
     public bool Complete(long fence, DateTimeOffset now, byte[] evidence)
     {
-        DispatchEvidence.Validate(evidence);
+        var safe = OutboxEvidence.Normalize(evidence, "qa-ready");
         using var transaction = db.BeginTransaction(deferred: false);
         Expire(transaction, now);
         var updated = Update(transaction, fence, "running", "qa-ready", now);
         if (updated)
-        {
-            using var insert = Command(transaction, """
-                INSERT INTO outbox (fence, evidence_id, payload)
-                SELECT fence, 'qa-' || task_key, $payload FROM attempts WHERE fence = $fence;
-                """, ("$payload", evidence), ("$fence", fence));
-            insert.ExecuteNonQuery();
-        }
+            AddOutbox(transaction, fence, safe);
         transaction.Commit();
         return updated;
     }
 
-    public void RequireRecovery(long fence, DateTimeOffset now) =>
-        Change(fence, now, "running", "recovery-required");
+    public void RequireRecovery(long fence, DateTimeOffset now, byte[]? evidence = null)
+    {
+        var safe = evidence is null ? null : OutboxEvidence.Normalize(evidence, "recovery-required");
+        using var transaction = db.BeginTransaction(deferred: false);
+        Expire(transaction, now);
+        if (Update(transaction, fence, "running", "recovery-required", now) && safe is not null)
+            AddOutbox(transaction, fence, safe);
+        transaction.Commit();
+    }
+
+    private void AddOutbox(SqliteTransaction transaction, long fence, byte[] evidence)
+    {
+        using var insert = Command(transaction, """
+            INSERT INTO outbox (fence, evidence_id, payload)
+            SELECT fence, 'qa-' || task_key, $payload FROM attempts WHERE fence = $fence;
+            """, ("$payload", evidence), ("$fence", fence));
+        insert.ExecuteNonQuery();
+    }
 
     public bool AbandonUncertain(long fence, DateTimeOffset now) =>
         Change(fence, now, "recovery-required", "abandoned");
@@ -181,7 +220,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         while (row.Read())
         {
             var state = row.GetString(0);
-            Contract.Require(state is "claimed" or "running" or "recovery-required" or "qa-ready" or "abandoned",
+            Contract.Require(state is "claimed" or "running" or "recovery-required" or "qa-ready" or "abandoned" or "heartbeat",
                 "invalid-dispatch-history");
             history.Add(state);
         }

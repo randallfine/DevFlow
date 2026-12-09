@@ -52,15 +52,22 @@ internal sealed class OwnerFiles
         });
     }
 
+    public byte[] ReadInput(string alias) => ReadDocument(InputPath(alias));
+
     public string InputDigest(string alias)
+    {
+        using var stream = File.OpenRead(InputPath(alias));
+        return Convert.ToHexStringLower(SHA256.HashData(stream));
+    }
+
+    private string InputPath(string alias)
     {
         Contract.Require(Contract.ValidAlias(alias), "invalid-input-alias");
         var inputs = Path.Combine(root, "inputs");
         RequirePrivate(inputs, directory: true);
         var file = Path.Combine(inputs, alias);
         RequirePrivate(file, directory: false);
-        using var stream = File.OpenRead(file);
-        return Convert.ToHexStringLower(SHA256.HashData(stream));
+        return file;
     }
 
     public static byte[] ReadDocument(string path)
