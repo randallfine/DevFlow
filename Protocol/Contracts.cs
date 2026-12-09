@@ -85,7 +85,7 @@ internal static partial class Contract
     public static void Validate(TaskEnvelope task)
     {
         Require(task.Version == 1, "unknown-version");
-        Require(ValidAlias(task.TaskId) && task.Revision > 0 && Repository().IsMatch(task.Repository ?? "") &&
+        Require(ValidAlias(task.TaskId) && task.Revision > 0 && ValidRepository(task.Repository) &&
             Commit().IsMatch(task.Commit ?? ""), "invalid-task-identity");
         Require(Text(task.Goal) && TextList(task.Scope) && TextList(task.Exclusions) &&
             TextList(task.AcceptanceCriteria) && TextList(task.Tests) && TextList(task.Evidence) &&
@@ -95,6 +95,8 @@ internal static partial class Contract
             (task.RequiredInputs.Length == 0 || task.AllowedEffects.Contains("inspect-input")), "effect-not-allowed");
     }
 
+    public static bool ValidRepository(string? value) => value is { Length: <= 200 } && Repository().IsMatch(value) &&
+        !value.EndsWith("/.", StringComparison.Ordinal) && !value.EndsWith("/..", StringComparison.Ordinal);
     public static bool ValidAlias(string? value) => Alias().IsMatch(value ?? "");
     public static bool ValidDigest(string? value) => Digest().IsMatch(value ?? "");
     public static bool ValidEffects(string[]? effects) => Unique(effects, effect => Effects.Contains(effect));

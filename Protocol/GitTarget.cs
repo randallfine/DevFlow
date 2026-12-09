@@ -37,8 +37,13 @@ internal static class GitTarget
                 WorkingDirectory = directory, RedirectStandardOutput = true, RedirectStandardError = true
             };
             // Do not let inherited repository-location environment variables redirect the local check.
-            foreach (var key in new[] { "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT" })
+            foreach (var key in new[] { "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+                "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+                "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM" })
                 start.Environment.Remove(key);
+            start.Environment["GIT_OPTIONAL_LOCKS"] = "0";
+            start.Environment["GIT_CONFIG_NOSYSTEM"] = "1";
+            start.Environment["GIT_CONFIG_GLOBAL"] = "/dev/null";
             foreach (var arg in args)
                 start.ArgumentList.Add(arg);
             using var git = Process.Start(start) ?? throw new ProtocolException("checkout-unavailable");

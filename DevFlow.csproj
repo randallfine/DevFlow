@@ -9,6 +9,8 @@
 
   <ItemGroup>
     <Compile Remove="tests/**/*.cs" />
+    <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.15" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13" />
     <InternalsVisibleTo Include="DevFlow.Tests" />
   </ItemGroup>
 
