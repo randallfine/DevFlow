@@ -3,7 +3,7 @@ using DevFlow.Protocol;
 namespace DevFlow.Dispatcher;
 
 internal sealed record DispatchPreflight(DispatchSettings Settings, VerifiedTask Task, string? ReceiptDigest,
-    ApprovedReview? Review);
+    ApprovedReview? Review, DateTimeOffset ObservedAt);
 
 internal sealed record DispatchTiming(TimeSpan ClaimLease, TimeSpan ActiveLease, TimeSpan Heartbeat, TimeSpan DefaultTimeout)
 {
@@ -13,7 +13,7 @@ internal sealed record DispatchTiming(TimeSpan ClaimLease, TimeSpan ActiveLease,
 
 internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, IDispatchTarget target,
     IAgentExecutor executor, TimeProvider time, bool simulation = false, DispatchTiming? timing = null,
-    Func<byte[], string, byte[]>? normalizeEvidence = null)
+    Func<byte[], string, byte[]>? normalizeEvidence = null, DispatchStoreHooks? storeHooks = null)
 {
     private readonly DispatchTiming limits = timing ?? DispatchTiming.Standard;
 
@@ -22,7 +22,8 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
         var settings = DispatchSettings.Read(files);
         ExecutionPolicy.Verify(settings, executor.Capability, simulation);
         var bytes = source.Read(settings.Source);
-        var task = ApprovalGate.Verify(bytes, files, time.GetUtcNow(), settings.OwnerKeySha256);
+        var t0 = time.GetUtcNow();
+        var task = ApprovalGate.Verify(bytes, files, t0, settings.OwnerKeySha256);
         Contract.Require(task.Mode == (simulation ? "simulation" : "owner"), "dispatch-approval-mode-invalid");
         var reviewMode = executor.Capability.Provider == "codex";
         var effects = task.Envelope.AllowedEffects;
@@ -35,10 +36,20 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
         var receipt = ApprovalGate.VerifyInputs(task, files);
         target.Verify(task.Envelope);
         Contract.Require(settings == DispatchSettings.Read(files), "dispatch-preflight-changed");
-        var current = ApprovalGate.Verify(bytes, files, time.GetUtcNow(), settings.OwnerKeySha256);
+        var t1 = time.GetUtcNow();
+        Contract.Require(t1 >= t0, "clock-regression");
+        var current = ApprovalGate.Verify(bytes, files, t1, settings.OwnerKeySha256);
         Contract.Require(task.Approval.ApprovalId == current.Approval.ApprovalId, "dispatch-preflight-changed");
-        var review = reviewMode ? CodexAuthorization.Verify(current, files, time.GetUtcNow()) : null;
-        return new(settings, current, receipt, review);
+        var observed = t1;
+        ApprovedReview? review = null;
+        if (reviewMode)
+        {
+            var t2 = time.GetUtcNow();
+            Contract.Require(t2 >= t1, "clock-regression");
+            review = CodexAuthorization.Verify(current, files, t2);
+            observed = t2;
+        }
+        return new(settings, current, receipt, review, observed);
     }
 
     public DispatchResult RunOnce() => RunOnceAsync().GetAwaiter().GetResult();
@@ -49,32 +60,38 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
         RequireNotCancelled(cancellationToken);
         var before = Preflight();
         RequireNotCancelled(cancellationToken);
-        using var store = new DispatchStore(files, create: true, time: time, normalize: normalizeEvidence);
-        var claim = store.Claim(DispatchIdentity.From(before.Task), default, limits.ClaimLease);
+        var beforeExpiry = EffectiveExpiry(before);
+        using var store = new DispatchStore(files, create: true, time: time, normalize: normalizeEvidence, hooks: storeHooks);
+        var claim = store.Claim(DispatchIdentity.From(before.Task), before.ObservedAt, limits.ClaimLease, beforeExpiry);
         if (claim.Status != "claimed" || claim.Fence is not { } fence)
             return claim;
 
         DispatchPreflight current;
         DateTimeOffset expiry;
+        DateTimeOffset postPreflight;
         try
         {
             current = Preflight();
+            Contract.Require(current.ObservedAt >= before.ObservedAt, "clock-regression");
             Contract.Require(before.Settings == current.Settings && before.Task.ExecutionKey == current.Task.ExecutionKey &&
                 before.Task.Approval.ApprovalId == current.Task.Approval.ApprovalId &&
                 before.ReceiptDigest == current.ReceiptDigest && before.Review == current.Review, "dispatch-preflight-changed");
+            expiry = EffectiveExpiry(current);
+            Contract.Require(expiry == beforeExpiry && current.Task.Approval.ExpiresAt == before.Task.Approval.ExpiresAt,
+                "dispatch-preflight-changed");
             RequireNotCancelled(cancellationToken);
             // The earliest applicable absolute expiry governs Start, launch, execution and publication.
-            expiry = current.Review is { } review && review.ExpiresAt < current.Task.Approval.ExpiresAt ?
-                review.ExpiresAt : current.Task.Approval.ExpiresAt;
-            Contract.Require(expiry > time.GetUtcNow(), "approval-not-current");
+            postPreflight = time.GetUtcNow();
+            Contract.Require(postPreflight >= current.ObservedAt, "clock-regression");
+            Contract.Require(expiry > postPreflight, "approval-not-current");
         }
         catch
         {
-            store.CancelBeforeStart(fence, default);
+            store.CancelBeforeStart(fence, before.ObservedAt);
             throw;
         }
 
-        switch (store.Start(fence, default, limits.ActiveLease, expiry, cancellationToken))
+        switch (store.Start(fence, postPreflight, limits.ActiveLease, expiry, cancellationToken))
         {
             case StartOutcome.Started:
                 break;
@@ -82,37 +99,48 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
                 throw new ProtocolException("approval-not-current");
             case StartOutcome.Cancelled:
                 throw new ProtocolException("cancelled-before-launch");
+            case StartOutcome.ClockRegression:
             default:
                 return new("recovery-required", fence);
         }
 
         return await Execute(store, fence, current.Review, current.Review?.Timeout ?? limits.DefaultTimeout, expiry,
-            cancellationToken);
+            postPreflight, cancellationToken);
     }
 
     private async Task<DispatchResult> Execute(IDispatchStore store, long fence, ApprovedReview? review,
-        TimeSpan approvedTimeout, DateTimeOffset expiry, CancellationToken cancellationToken)
+        TimeSpan approvedTimeout, DateTimeOffset expiry, DateTimeOffset initialObserved, CancellationToken cancellationToken)
     {
+        var lastObserved = initialObserved;
         // Re-evaluate after Start and immediately before invocation. Nothing has been invoked on this path.
         var launch = time.GetUtcNow();
-        if (launch >= expiry || cancellationToken.IsCancellationRequested)
+        if (launch < lastObserved || launch >= expiry || cancellationToken.IsCancellationRequested)
         {
-            store.RequireRecovery(fence, launch);
+            if (launch >= lastObserved)
+                lastObserved = launch;
+            store.RequireRecovery(fence, lastObserved);
             return new("recovery-required", fence);
         }
+        lastObserved = launch;
 
         var remaining = expiry - launch;
         using var deadline = new CancellationTokenSource(remaining < approvedTimeout ? remaining : approvedTimeout, time);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, cancellationToken);
         var invokeAt = time.GetUtcNow();
-        if (stop.IsCancellationRequested || invokeAt >= expiry)
+        if (stop.IsCancellationRequested || invokeAt < lastObserved || invokeAt >= expiry)
         {
-            store.RequireRecovery(fence, invokeAt);
+            if (invokeAt >= lastObserved)
+                lastObserved = invokeAt;
+            store.RequireRecovery(fence, lastObserved);
             return new("recovery-required", fence);
         }
+        lastObserved = invokeAt;
 
         var expired = false;
+        var regressed = false;
+        var storeFailed = false;
         Task<ExecutionResult>? running = null;
+        ExecutionResult? result;
         try
         {
             running = executor.ExecuteAsync(review, stop.Token);
@@ -122,6 +150,13 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
                 if (await Task.WhenAny(running, tick) == running || stop.IsCancellationRequested)
                     break;
                 var heartbeatAt = time.GetUtcNow();
+                if (heartbeatAt < lastObserved)
+                {
+                    regressed = true;
+                    stop.Cancel();
+                    break;
+                }
+                lastObserved = heartbeatAt;
                 if (heartbeatAt >= expiry)
                 {
                     expired = true;
@@ -129,45 +164,97 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
                     break;
                 }
 
-                if (!store.Renew(fence, heartbeatAt, limits.ActiveLease, expiry, stop.Token))
+                bool renewed;
+                try
                 {
-                    expired |= time.GetUtcNow() >= expiry;
+                    renewed = store.Renew(fence, heartbeatAt, limits.ActiveLease, expiry, stop.Token);
+                }
+                catch
+                {
+                    storeFailed = true;
+                    stop.Cancel();
+                    await AwaitStopped(running);
+                    throw;
+                }
+
+                if (!renewed)
+                {
+                    var afterRenew = time.GetUtcNow();
+                    if (afterRenew < lastObserved)
+                        regressed = true;
+                    else
+                        lastObserved = afterRenew;
+                    expired |= lastObserved >= expiry;
                     stop.Cancel();
                     break;
                 }
             }
 
-            var result = stop.IsCancellationRequested ? await AwaitStopped(running) : await running;
-            var completedAt = time.GetUtcNow();
-            expired |= completedAt >= expiry;
-            if (stop.IsCancellationRequested || expired || result?.Outcome != "qa-ready")
-            {
-                var mock = result?.Mock;
-                if (mock is { MockInvocations: 1 } && mock.Reason != "termination-unverified" &&
-                    (stop.IsCancellationRequested || expired))
-                    mock = CodexMockEvidence.Failed(deadline.IsCancellationRequested || expired ? "timed-out" : "cancelled", 1);
-                store.RequireRecovery(fence, completedAt, mock is null ? null : ProtocolJson.Write(mock));
-                return new("recovery-required", fence);
-            }
-
-            var evidence = OutboxEvidence.FromResult(result);
-            return new(store.Complete(fence, completedAt, evidence, expiry, stop.Token) ?
-                "qa-ready" : "recovery-required", fence);
+            result = stop.IsCancellationRequested ? await AwaitStopped(running) : await running;
         }
-        catch
+        catch when (!storeFailed)
         {
             stop.Cancel();
             if (running is not null)
                 await AwaitStopped(running);
             // A failure after running is recorded never allows an automatic resume or replacement.
-            store.RequireRecovery(fence, default);
+            store.RequireRecovery(fence, lastObserved);
             return new("recovery-required", fence);
+        }
+
+        try
+        {
+            var completedAt = time.GetUtcNow();
+            if (completedAt < lastObserved)
+                regressed = true;
+            else
+                lastObserved = completedAt;
+            expired |= lastObserved >= expiry;
+
+            if (stop.IsCancellationRequested || expired || regressed || result?.Outcome != "qa-ready")
+            {
+                var mock = result?.Mock;
+                if (mock is { MockInvocations: 1 } && mock.Reason != "termination-unverified" &&
+                    (stop.IsCancellationRequested || expired || regressed))
+                    mock = CodexMockEvidence.Failed(deadline.IsCancellationRequested || expired || regressed ? "timed-out" : "cancelled", 1);
+                store.RequireRecovery(fence, lastObserved, mock is null ? null : ProtocolJson.Write(mock));
+                return new("recovery-required", fence);
+            }
+
+            byte[] evidence;
+            try
+            {
+                evidence = OutboxEvidence.FromResult(result);
+            }
+            catch (ProtocolException)
+            {
+                store.RequireRecovery(fence, lastObserved);
+                return new("recovery-required", fence);
+            }
+
+            // Store exceptions (callback failure, unrelated SQLite error, uncertain commit, recovery failure) propagate fail-closed.
+            if (!store.Complete(fence, lastObserved, evidence, expiry, stop.Token))
+            {
+                if (result.Mock is { MockInvocations: 1 })
+                {
+                    var reason = cancellationToken.IsCancellationRequested ? "cancelled" : "timed-out";
+                    store.RequireRecovery(fence, lastObserved, ProtocolJson.Write(CodexMockEvidence.Failed(reason, 1)));
+                }
+                return new("recovery-required", fence);
+            }
+
+            return new("qa-ready", fence);
         }
         finally
         {
             stop.Cancel();
         }
     }
+
+    private static DateTimeOffset EffectiveExpiry(DispatchPreflight preflight) =>
+        preflight.Review is { } review && review.ExpiresAt < preflight.Task.Approval.ExpiresAt
+            ? review.ExpiresAt
+            : preflight.Task.Approval.ExpiresAt;
 
     private static async Task<ExecutionResult?> AwaitStopped(Task<ExecutionResult> task)
     {

@@ -66,7 +66,11 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
         Assert.Equal(new DispatchResult("recovery-required", 1), await service.RunOnceAsync());
         Assert.Single(File.ReadAllLines(Path.Combine(f.Root, "workspace", "calls")));
         using var db = new DispatchStore(f.Files, create: false, readOnly: true);
-        var first = Assert.IsType<OutboxEntry>(db.ReadEvidence(1));
+        Assert.Null(db.ReadEvidence(1));
+        using var cliOut = new StringWriter();
+        Assert.Equal(1, DispatchCli.Run(["evidence", f.Root, "1"], cliOut));
+        Assert.Equal("blocked: evidence-not-found", cliOut.ToString().Trim());
+        var first = Assert.IsType<DiagnosticEntry>(db.ReadRecoveryDiagnostic(1));
         var evidence = CodexMockEvidence.Read(first.Body);
         Assert.Equal(reason, evidence.Reason);
         Assert.Equal(1, evidence.MockInvocations);
@@ -74,7 +78,7 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
         Assert.Null(evidence.InputTokens);
         Assert.Null(evidence.CostCents);
         Assert.DoesNotContain("canary", Encoding.UTF8.GetString(first.Body));
-        output.WriteLine($"mock failure: {reason} → recovery-required; second attempt blocked; real invocations=0");
+        output.WriteLine($"mock failure: {reason} → recovery-required; second attempt blocked; isolated diagnostic; real invocations=0");
     }
 
     [Theory]
@@ -100,10 +104,14 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
         Assert.Equal(new DispatchResult("recovery-required", 1), await running.WaitAsync(TimeSpan.FromSeconds(10)));
         await Until(() => !IsRunning(pid));
         using var store = new DispatchStore(f.Files, create: false, readOnly: true);
-        var evidence = CodexMockEvidence.Read(Assert.IsType<OutboxEntry>(store.ReadEvidence(1)).Body);
+        Assert.Null(store.ReadEvidence(1));
+        using var cliOut = new StringWriter();
+        Assert.Equal(1, DispatchCli.Run(["evidence", f.Root, "1"], cliOut));
+        Assert.Equal("blocked: evidence-not-found", cliOut.ToString().Trim());
+        var evidence = CodexMockEvidence.Read(Assert.IsType<DiagnosticEntry>(store.ReadRecoveryDiagnostic(1)).Body);
         Assert.Equal(action == "timeout" ? "timed-out" : "cancelled", evidence.Reason);
         Assert.Equal(0, evidence.RealInvocations);
-        output.WriteLine($"mock {action}: subprocess and child stopped; recovery-required; real invocations=0");
+        output.WriteLine($"mock {action}: subprocess and child stopped; recovery-required; isolated diagnostic; real invocations=0");
     }
 
     [Theory]
@@ -210,11 +218,13 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
 
     [Theory]
     [InlineData(8, false, "abandoned")]
-    [InlineData(9, false, "recovery-required")]
+    [InlineData(9, false, "abandoned")]
     [InlineData(10, false, "recovery-required")]
-    [InlineData(11, true, "recovery-required")]
+    [InlineData(11, false, "recovery-required")]
     [InlineData(12, true, "recovery-required")]
-    [InlineData(13, true, "qa-ready")]
+    [InlineData(13, true, "recovery-required")]
+    [InlineData(14, true, "recovery-required")]
+    [InlineData(15, true, "qa-ready")]
     public async Task EarlierCodexGrantExpiryGovernsStartLaunchAndPublication(int jumpRead, bool expectedCall, string finalState)
     {
         using var f = new SyntheticFixture();
@@ -227,7 +237,7 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
         {
             var index = reads++;
             if (finalState == "qa-ready")
-                return index >= 11 ? grantExpiry.AddTicks(-1) : grantExpiry.AddSeconds(-10);
+                return index >= 12 ? grantExpiry.AddTicks(-1) : grantExpiry.AddSeconds(-10);
             return index >= jumpRead ? grantExpiry : grantExpiry.AddSeconds(-10);
         });
         var timing = new DispatchTiming(TimeSpan.FromHours(2), TimeSpan.FromHours(2),
@@ -255,9 +265,13 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
         if (finalState != "qa-ready")
         {
             Assert.DoesNotContain("qa-ready", history);
-            if (store.ReadEvidence(1) is { } entry)
+            Assert.Null(store.ReadEvidence(1));
+            using var cliOut = new StringWriter();
+            Assert.Equal(1, DispatchCli.Run(["evidence", f.Root, "1"], cliOut));
+            Assert.Equal("blocked: evidence-not-found", cliOut.ToString().Trim());
+            if (store.ReadRecoveryDiagnostic(1) is { } diag)
             {
-                var failed = CodexMockEvidence.Read(entry.Body);
+                var failed = CodexMockEvidence.Read(diag.Body);
                 Assert.Equal("recovery-required", failed.Outcome);
                 Assert.Equal("timed-out", failed.Reason);
                 Assert.Equal(1, failed.MockInvocations);
@@ -299,7 +313,7 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
         var start = grantExpiry.AddMilliseconds(-450);
         var clock = new CallbackClock(() =>
         {
-            if (reads++ < 9)
+            if (reads++ < 10)
                 return start;
             origin ??= Stopwatch.GetTimestamp();
             return start + Stopwatch.GetElapsedTime(origin.Value);
@@ -319,7 +333,11 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
         Assert.Single(File.ReadAllLines(Path.Combine(f.Root, "workspace", "calls")));
         using var store = new DispatchStore(f.Files, create: false, readOnly: true);
         Assert.DoesNotContain("qa-ready", store.ReadHistory(1));
-        var evidence = CodexMockEvidence.Read(Assert.IsType<OutboxEntry>(store.ReadEvidence(1)).Body);
+        Assert.Null(store.ReadEvidence(1));
+        using var cliOut = new StringWriter();
+        Assert.Equal(1, DispatchCli.Run(["evidence", f.Root, "1"], cliOut));
+        Assert.Equal("blocked: evidence-not-found", cliOut.ToString().Trim());
+        var evidence = CodexMockEvidence.Read(Assert.IsType<DiagnosticEntry>(store.ReadRecoveryDiagnostic(1)).Body);
         Assert.Equal("recovery-required", evidence.Outcome);
         Assert.Equal("timed-out", evidence.Reason);
         Assert.Equal(1, evidence.MockInvocations);
@@ -350,6 +368,12 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
         using var store = new DispatchStore(f.Files, create: false, readOnly: true);
         Assert.Equal(new[] { "claimed", "running", "recovery-required" }, store.ReadHistory(1));
         Assert.Null(store.ReadEvidence(1));
+        using var cliOut = new StringWriter();
+        Assert.Equal(1, DispatchCli.Run(["evidence", f.Root, "1"], cliOut));
+        Assert.Equal("blocked: evidence-not-found", cliOut.ToString().Trim());
+        var diag = CodexMockEvidence.Read(Assert.IsType<DiagnosticEntry>(store.ReadRecoveryDiagnostic(1)).Body);
+        Assert.Equal("recovery-required", diag.Outcome);
+        Assert.Equal("timed-out", diag.Reason);
         Assert.Equal("codex-authorization-mismatch",
             (await Assert.ThrowsAsync<ProtocolException>(() => service.RunOnceAsync())).Message);
         Assert.Single(File.ReadAllLines(callsFile));

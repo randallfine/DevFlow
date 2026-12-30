@@ -88,4 +88,21 @@ internal static class OutboxEvidence
             throw new ProtocolException("evidence-not-public");
         }
     }
+
+    public static byte[] NormalizeRecoveryDiagnostic(byte[] bytes)
+    {
+        Contract.Require(bytes.Length is > 0 and <= ProtocolJson.MaxDocumentBytes, "evidence-not-public");
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(bytes);
+            Contract.Require(document.RootElement.GetProperty("mode").GetString() == "codex-mock", "evidence-not-public");
+            var mock = CodexMockEvidence.Read(bytes);
+            Contract.Require(mock.Outcome == "recovery-required", "evidence-not-public");
+            return ProtocolJson.Write(mock);
+        }
+        catch (Exception failure) when (failure is System.Text.Json.JsonException or InvalidOperationException or KeyNotFoundException)
+        {
+            throw new ProtocolException("evidence-not-public");
+        }
+    }
 }

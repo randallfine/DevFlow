@@ -13,7 +13,8 @@ public sealed class LeaseTests
         var now = SyntheticFixture.Now;
         using var store = new DispatchStore(f.Files, create: true);
         var lease = TimeSpan.FromSeconds(5);
-        Assert.Equal(new DispatchResult("claimed", 1), store.Claim(new("a", "a"), now, lease));
+        var grant = now.AddMinutes(10);
+        Assert.Equal(new DispatchResult("claimed", 1), store.Claim(new("a", "a"), now, lease, grant));
         Assert.False(store.Renew(1, now, lease));
         Assert.True(store.Start(1, now, lease));
         Assert.False(store.Renew(2, now, lease));
@@ -24,7 +25,7 @@ public sealed class LeaseTests
         Assert.Null(store.ReadEvidence(1));
         Assert.Equal(new[] { "claimed", "running", "heartbeat", "heartbeat", "recovery-required" }, store.ReadHistory(1));
         Assert.True(store.AbandonUncertain(1, now.AddSeconds(13)));
-        Assert.Equal(new DispatchResult("claimed", 2), store.Claim(new("b", "b"), now.AddSeconds(13), lease));
+        Assert.Equal(new DispatchResult("claimed", 2), store.Claim(new("b", "b"), now.AddSeconds(13), lease, grant));
         Assert.True(store.Start(2, now.AddSeconds(13), lease));
         Assert.False(store.Renew(1, now.AddSeconds(14), lease));
         Assert.True(store.Renew(2, now.AddSeconds(14), lease));
@@ -91,13 +92,15 @@ public sealed class LeaseTests
         TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(45));
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    public async Task ExpiryDuringStartRefusesWithZeroInvocations(int ticksPast)
+    [InlineData(6, 0)]
+    [InlineData(6, 1)]
+    [InlineData(7, 0)]
+    [InlineData(7, 1)]
+    public async Task ExpiryDuringStartRefusesWithZeroInvocations(int jumpRead, int ticksPast)
     {
         var late = Expiry.AddTicks(ticksPast);
-        // Reads 0..5 cover both preflights, claim and post-preflight check; read 6 is store.Start.
-        var clock = new ScriptedClock(read => read >= 6 ? late : SyntheticFixture.Now);
+        // Reads 0..5 cover both preflights, claim and post-preflight check; read 6 is store.Start in-tx, read 7 is commit hook.
+        var clock = new ScriptedClock(read => read >= jumpRead ? late : SyntheticFixture.Now);
         var (service, executor, f) = BuildExpiry(clock);
         using var _ = f;
         var failure = await Assert.ThrowsAsync<ProtocolException>(() => service.RunOnceAsync());
@@ -113,20 +116,20 @@ public sealed class LeaseTests
     {
         using var f = new SyntheticFixture();
         using var store = new DispatchStore(f.Files, create: true);
-        Assert.Equal("claimed", store.Claim(new("a", "a"), SyntheticFixture.Now, TimeSpan.FromMinutes(20)).Status);
+        Assert.Equal("claimed", store.Claim(new("a", "a"), SyntheticFixture.Now, TimeSpan.FromMinutes(20), Expiry).Status);
         Assert.False(store.Start(1, Expiry, TimeSpan.FromSeconds(15), Expiry));
         Assert.Equal(new[] { "claimed", "abandoned" }, store.ReadHistory(1));
     }
 
     [Theory]
-    [InlineData(7, 0)]
-    [InlineData(7, 1)]
     [InlineData(8, 0)]
     [InlineData(8, 1)]
+    [InlineData(9, 0)]
+    [InlineData(9, 1)]
     public async Task ExactExpiryLaunchBoundaryAfterStartNeverInvokesExecutor(int jumpRead, int ticksPast)
     {
         var late = Expiry.AddTicks(ticksPast);
-        // Read 6 succeeds in store.Start; read 7 is post-Start re-evaluation and read 8 is the pre-invocation guard.
+        // Reads 6/7 succeed in store.Start; read 8 is post-Start re-evaluation and read 9 is the pre-invocation guard.
         var clock = new ScriptedClock(read => read >= jumpRead ? late : SyntheticFixture.Now);
         var (service, executor, f) = BuildExpiry(clock);
         using var _ = f;
@@ -159,13 +162,15 @@ public sealed class LeaseTests
     }
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    public async Task ExpiryAtStoreCompletionTransitionBlocksPublication(int ticksPast)
+    [InlineData(11, 0)]
+    [InlineData(11, 1)]
+    [InlineData(12, 0)]
+    [InlineData(12, 1)]
+    public async Task ExpiryAtStoreCompletionTransitionBlocksPublication(int jumpRead, int ticksPast)
     {
         var late = Expiry.AddTicks(ticksPast);
-        // Read 9 is post-execution check (still < Expiry); read 10 is store.Complete after OutboxEvidence preparation.
-        var clock = new ScriptedClock(read => read >= 10 ? late : SyntheticFixture.Now);
+        // Read 10 is post-execution check (still < Expiry); read 11 is store.Complete in-tx; read 12 is commit hook.
+        var clock = new ScriptedClock(read => read >= jumpRead ? late : SyntheticFixture.Now);
         var (service, executor, f) = BuildExpiry(clock);
         using var _ = f;
         Assert.Equal(new DispatchResult("recovery-required", 1), await service.RunOnceAsync());
@@ -181,7 +186,7 @@ public sealed class LeaseTests
         using var f = new SyntheticFixture();
         using var store = new DispatchStore(f.Files, create: true);
         var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
-        store.Claim(new("a", "a"), SyntheticFixture.Now, TimeSpan.FromMinutes(1));
+        store.Claim(new("a", "a"), SyntheticFixture.Now, TimeSpan.FromMinutes(1), Expiry);
         Assert.True(store.Start(1, SyntheticFixture.Now, TimeSpan.FromMinutes(20), Expiry));
         Assert.False(store.Complete(1, Expiry, evidence, Expiry));
         Assert.Null(store.ReadEvidence(1));
@@ -213,7 +218,7 @@ public sealed class LeaseTests
         var sawZeroCallPostStartRecovery = false;
         var sawPostCallRecovery = false;
         var sawQaReady = false;
-        for (var jump = 0; jump <= 14; jump++)
+        for (var jump = 0; jump <= 16; jump++)
         {
             var clock = new ScriptedClock(read => read >= jump ? Expiry : SyntheticFixture.Now);
             var (service, executor, f) = BuildExpiry(clock);
@@ -262,9 +267,9 @@ public sealed class LeaseTests
         var executor = new HangingExecutor(() => cancelled = true);
         var timing = new DispatchTiming(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5),
             TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30));
-        // Hold 250ms before expiry until post-Start launch (read 7), then advance real elapsed time.
+        // Hold 250ms before expiry until post-Start launch (read 8), then advance real elapsed time.
         var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
-            executor, new LaunchRealtimeClock(Expiry.AddMilliseconds(-250), startRead: 7), simulation: true, timing);
+            executor, new LaunchRealtimeClock(Expiry.AddMilliseconds(-250), startRead: 8), simulation: true, timing);
         Assert.Equal(new DispatchResult("recovery-required", 1), await service.RunOnceAsync().WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.True(cancelled);
         Assert.Equal(1, executor.Calls);
@@ -283,19 +288,29 @@ public sealed class LeaseTests
         var clock = new FixtureClock(Expiry.AddSeconds(-5));
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hitBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resumeBusy = new ManualResetEventSlim();
         var executor = new GateExecutor(entered, release);
+        var hooks = new DispatchStoreHooks(OnBusy: (op, attempt) =>
+        {
+            if (op == "complete" && attempt == 1)
+            {
+                hitBusy.TrySetResult();
+                Assert.True(resumeBusy.Wait(TimeSpan.FromSeconds(5)));
+            }
+        });
         var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
-            executor, clock, simulation: true, ExpiryTiming);
+            executor, clock, simulation: true, ExpiryTiming, storeHooks: hooks);
 
         var run = Task.Run(() => service.RunOnceAsync());
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         using var lockScope = LockDatabase(f);
         release.SetResult();
-        await Task.Delay(80);
-        Assert.False(run.IsCompleted);
+        await hitBusy.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         clock.Now = Expiry.AddTicks(ticksPast);
         lockScope.Tx.Rollback();
+        resumeBusy.Set();
 
         Assert.Equal(new DispatchResult("recovery-required", 1), await run.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(1, executor.Calls);
@@ -318,25 +333,35 @@ public sealed class LeaseTests
         var clock = new FixtureClock(Expiry.AddSeconds(-30));
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hitBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resumeBusy = new ManualResetEventSlim();
         var executor = new GateExecutor(entered, release);
         var timing = new DispatchTiming(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(10),
             TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(45));
+        var hooks = new DispatchStoreHooks(OnBusy: (op, attempt) =>
+        {
+            if (op == "complete" && attempt == 1)
+            {
+                hitBusy.TrySetResult();
+                Assert.True(resumeBusy.Wait(TimeSpan.FromSeconds(5)));
+            }
+        });
         var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
-            executor, clock, simulation: true, timing);
+            executor, clock, simulation: true, timing, storeHooks: hooks);
 
         using var cts = new CancellationTokenSource();
         var run = Task.Run(() => service.RunOnceAsync(cts.Token));
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         using var lockScope = LockDatabase(f);
         release.SetResult();
-        await Task.Delay(80);
-        Assert.False(run.IsCompleted);
+        await hitBusy.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         if (mode == "cancel")
             cts.Cancel();
         else
             clock.Now = Expiry.AddSeconds(-15);
         lockScope.Tx.Rollback();
+        resumeBusy.Set();
 
         Assert.Equal(new DispatchResult("recovery-required", 1), await run.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(1, executor.Calls);
@@ -386,7 +411,9 @@ public sealed class LeaseTests
         var clock = new FixtureClock(Expiry.AddSeconds(-5));
         var executor = new FixtureExecutor();
         var inSecondPreflight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hitBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releasePreflight = new ManualResetEventSlim();
+        using var resumeBusy = new ManualResetEventSlim();
         var verifies = 0;
         var target = new FixtureTarget(() =>
         {
@@ -396,19 +423,27 @@ public sealed class LeaseTests
                 Assert.True(releasePreflight.Wait(TimeSpan.FromSeconds(5)));
             }
         });
+        var hooks = new DispatchStoreHooks(OnBusy: (op, attempt) =>
+        {
+            if (op == "start" && attempt == 1)
+            {
+                hitBusy.TrySetResult();
+                Assert.True(resumeBusy.Wait(TimeSpan.FromSeconds(5)));
+            }
+        });
         var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), target,
-            executor, clock, simulation: true, ExpiryTiming);
+            executor, clock, simulation: true, ExpiryTiming, storeHooks: hooks);
 
         var run = Task.Run(() => service.RunOnceAsync());
         await inSecondPreflight.Task.WaitAsync(TimeSpan.FromSeconds(5));
         using var lockScope = LockDatabase(f);
         releasePreflight.Set();
-        await Task.Delay(80);
-        Assert.False(run.IsCompleted);
+        await hitBusy.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(0, executor.Calls);
 
         clock.Now = Expiry.AddTicks(ticksPast);
         lockScope.Tx.Rollback();
+        resumeBusy.Set();
 
         var failure = await Assert.ThrowsAsync<ProtocolException>(() => run.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal("approval-not-current", failure.Message);
@@ -432,9 +467,15 @@ public sealed class LeaseTests
             var clock = new FixtureClock(Expiry.AddSeconds(-5));
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var renewBusyCount = 0;
             var executor = new CancellableWaitExecutor(entered, cancelled);
+            var hooks = new DispatchStoreHooks(OnBusy: (op, _) =>
+            {
+                if (op == "renew")
+                    Interlocked.Increment(ref renewBusyCount);
+            });
             var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
-                executor, clock, simulation: true, fastHeartbeat);
+                executor, clock, simulation: true, fastHeartbeat, storeHooks: hooks);
 
             var run = Task.Run(() => service.RunOnceAsync());
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -445,12 +486,13 @@ public sealed class LeaseTests
             lockScope.Tx.Rollback();
 
             Assert.Equal(new DispatchResult("recovery-required", 1), await run.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(0, renewBusyCount);
             Assert.Equal(new[] { "claimed", "running", "recovery-required" }, History(f));
             using var store = new DispatchStore(f.Files, create: false, readOnly: true);
             Assert.Null(store.ReadEvidence(1));
         }
 
-        // 2. Clock crosses expiry while Renew is blocked acquiring the SQLite write transaction.
+        // 2. Clock crosses expiry while Renew is blocked at actual SQLITE_BUSY.
         using (var f = new SyntheticFixture())
         {
             DispatchFixture.Supply(f);
@@ -458,24 +500,870 @@ public sealed class LeaseTests
             var clock = new FixtureClock(Expiry.AddSeconds(-5));
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var hitBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var resumeBusy = new ManualResetEventSlim();
             var executor = new CancellableWaitExecutor(entered, cancelled);
+            var hooks = new DispatchStoreHooks(OnBusy: (op, attempt) =>
+            {
+                if (op == "renew" && attempt == 1)
+                {
+                    hitBusy.TrySetResult();
+                    Assert.True(resumeBusy.Wait(TimeSpan.FromSeconds(5)));
+                }
+            });
             var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
-                executor, clock, simulation: true, fastHeartbeat);
+                executor, clock, simulation: true, fastHeartbeat, storeHooks: hooks);
 
             var run = Task.Run(() => service.RunOnceAsync());
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             using var lockScope = LockDatabase(f);
-            await Task.Delay(110);
+            await hitBusy.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.False(cancelled.Task.IsCompleted);
 
             clock.Now = Expiry;
             lockScope.Tx.Rollback();
+            resumeBusy.Set();
 
             await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(new DispatchResult("recovery-required", 1), await run.WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.Equal(new[] { "claimed", "running", "recovery-required" }, History(f));
             using var store = new DispatchStore(f.Files, create: false, readOnly: true);
             Assert.Null(store.ReadEvidence(1));
+        }
+    }
+
+    [Theory]
+    [InlineData("after-state", "exact")]
+    [InlineData("after-state", "plus-tick")]
+    [InlineData("after-outbox", "exact")]
+    [InlineData("after-outbox", "plus-tick")]
+    [InlineData("commit-hook", "exact")]
+    [InlineData("commit-hook", "plus-tick")]
+    [InlineData("commit-hook", "cancel")]
+    [InlineData("commit-hook", "prior-lease")]
+    public void CompleteCommitHookRollsBackAtomicallyAcrossAllBoundaries(string point, string trigger)
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var lease = trigger == "prior-lease" ? TimeSpan.FromSeconds(10) : TimeSpan.FromHours(1);
+        var clock = new FixtureClock(start);
+        using var cts = new CancellationTokenSource();
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+
+        void Trip()
+        {
+            switch (trigger)
+            {
+                case "exact":
+                    clock.Now = Expiry;
+                    break;
+                case "plus-tick":
+                    clock.Now = Expiry.AddTicks(1);
+                    break;
+                case "cancel":
+                    cts.Cancel();
+                    break;
+                case "prior-lease":
+                    clock.Now = start.Add(lease);
+                    break;
+            }
+        }
+
+        var hooks = new DispatchStoreHooks(
+            AfterStateWrite: op => { if (op == "complete" && point == "after-state") Trip(); },
+            AfterOutboxWrite: op => { if (op == "complete" && point == "after-outbox") Trip(); },
+            BeforeCommitHookEvaluate: op => { if (op == "complete" && point == "commit-hook") Trip(); });
+
+        using var store = new DispatchStore(f.Files, create: true, time: clock, hooks: hooks);
+        Assert.Equal("claimed", store.Claim(new("a", "a"), start, lease, Expiry).Status);
+        Assert.True(store.Start(1, start, lease, Expiry));
+        Assert.False(store.Complete(1, start, evidence, Expiry, cts.Token));
+        Assert.True(store.IsAutocommit);
+
+        // Verify rollback and final recovery state from an independent second connection.
+        using var reader = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.Null(reader.ReadEvidence(1));
+        var history = reader.ReadHistory(1);
+        Assert.DoesNotContain("qa-ready", history);
+        Assert.Equal(new[] { "claimed", "running", "recovery-required" }, history);
+    }
+
+    [Theory]
+    [InlineData("after-state", "exact")]
+    [InlineData("after-state", "plus-tick")]
+    [InlineData("commit-hook", "exact")]
+    [InlineData("commit-hook", "cancel")]
+    [InlineData("commit-hook", "prior-lease")]
+    public void StartCommitHookRollsBackAtomicallyAcrossAllBoundaries(string point, string trigger)
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var lease = trigger == "prior-lease" ? TimeSpan.FromSeconds(10) : TimeSpan.FromHours(1);
+        var clock = new FixtureClock(start);
+        using var cts = new CancellationTokenSource();
+
+        void Trip()
+        {
+            switch (trigger)
+            {
+                case "exact":
+                    clock.Now = Expiry;
+                    break;
+                case "plus-tick":
+                    clock.Now = Expiry.AddTicks(1);
+                    break;
+                case "cancel":
+                    cts.Cancel();
+                    break;
+                case "prior-lease":
+                    clock.Now = start.Add(lease);
+                    break;
+            }
+        }
+
+        var hooks = new DispatchStoreHooks(
+            AfterStateWrite: op => { if (op == "start" && point == "after-state") Trip(); },
+            BeforeCommitHookEvaluate: op => { if (op == "start" && point == "commit-hook") Trip(); });
+
+        using var store = new DispatchStore(f.Files, create: true, time: clock, hooks: hooks);
+        Assert.Equal("claimed", store.Claim(new("a", "a"), start, lease, Expiry).Status);
+        var outcome = store.Start(1, start, lease, Expiry, cts.Token);
+        Assert.True(store.IsAutocommit);
+
+        var expectedOutcome = trigger switch
+        {
+            "cancel" => StartOutcome.Cancelled,
+            "prior-lease" => StartOutcome.Unavailable,
+            _ => StartOutcome.Expired
+        };
+        var expectedState = trigger == "prior-lease" ? "recovery-required" : "abandoned";
+        Assert.Equal(expectedOutcome, outcome);
+
+        using var reader = new DispatchStore(f.Files, create: false, readOnly: true);
+        var history = reader.ReadHistory(1);
+        Assert.DoesNotContain("running", history);
+        Assert.Equal(new[] { "claimed", expectedState }, history);
+    }
+
+    [Theory]
+    [InlineData("after-state", "exact")]
+    [InlineData("after-state", "cancel")]
+    [InlineData("after-state", "prior-lease")]
+    [InlineData("commit-hook", "exact")]
+    [InlineData("commit-hook", "cancel")]
+    [InlineData("commit-hook", "prior-lease")]
+    public void RenewCommitHookRollsBackAtomicallyAcrossAllBoundaries(string point, string trigger)
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var lease = trigger == "prior-lease" ? TimeSpan.FromSeconds(10) : TimeSpan.FromHours(1);
+        var clock = new FixtureClock(start);
+        using var cts = new CancellationTokenSource();
+
+        void Trip()
+        {
+            switch (trigger)
+            {
+                case "exact":
+                    clock.Now = Expiry;
+                    break;
+                case "cancel":
+                    cts.Cancel();
+                    break;
+                case "prior-lease":
+                    clock.Now = start.Add(lease);
+                    break;
+            }
+        }
+
+        var hooks = new DispatchStoreHooks(
+            AfterStateWrite: op => { if (op == "renew" && point == "after-state") Trip(); },
+            BeforeCommitHookEvaluate: op => { if (op == "renew" && point == "commit-hook") Trip(); });
+
+        using var store = new DispatchStore(f.Files, create: true, time: clock, hooks: hooks);
+        Assert.Equal("claimed", store.Claim(new("a", "a"), start, lease, Expiry).Status);
+        Assert.True(store.Start(1, start, lease, Expiry));
+        var beforeDeadline = ReadDeadlineTicks(f, 1);
+
+        Assert.False(store.Renew(1, start, TimeSpan.FromMinutes(30), Expiry, cts.Token));
+        Assert.True(store.IsAutocommit);
+
+        using var reader = new DispatchStore(f.Files, create: false, readOnly: true);
+        var history = reader.ReadHistory(1);
+        Assert.DoesNotContain("heartbeat", history);
+        Assert.Equal(beforeDeadline, ReadDeadlineTicks(f, 1));
+        if (trigger == "cancel")
+            Assert.Equal(new[] { "claimed", "running" }, history);
+        else
+            Assert.Equal(new[] { "claimed", "running", "recovery-required" }, history);
+    }
+
+    [Fact]
+    public void SubMillisecondBoundaryEnforcedAndAuthorizedEvidenceReadablePostExpiry()
+    {
+        using var f = new SyntheticFixture();
+        var subMsExpiry = SyntheticFixture.Now.AddSeconds(10).AddTicks(5_000); // +0.5ms past whole ms
+        var justBefore = subMsExpiry.AddTicks(-1); // 100ns before expiry
+        var clock = new FixtureClock(SyntheticFixture.Now);
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+
+        using (var store = new DispatchStore(f.Files, create: true, time: clock))
+        {
+            Assert.Equal("claimed", store.Claim(new("a", "a"), SyntheticFixture.Now, TimeSpan.FromMinutes(1), subMsExpiry).Status);
+            clock.Now = justBefore;
+            Assert.True(store.Start(1, justBefore, TimeSpan.FromMinutes(1), subMsExpiry));
+            Assert.True(store.Renew(1, justBefore, TimeSpan.FromMinutes(1), subMsExpiry));
+            Assert.Equal(subMsExpiry.UtcTicks, ReadDeadlineTicks(f, 1));
+            Assert.True(store.Complete(1, justBefore, evidence, subMsExpiry));
+        }
+
+        // Advance well past expiry: properly hook-authorized qa-ready evidence remains readable for QA.
+        clock.Now = subMsExpiry.AddHours(1);
+        using (var ro = new DispatchStore(f.Files, create: false, readOnly: true))
+        {
+            Assert.NotNull(ro.ReadEvidence(1));
+        }
+        using var cliOut = new StringWriter();
+        Assert.Equal(0, DispatchCli.Run(["evidence", f.Root, "1"], cliOut));
+        Assert.Contains("\"outcome\":\"qa-ready\"", cliOut.ToString());
+
+        // Exact sub-ms expiry rejects Start, Renew, and Complete.
+        using var rejectStore = new DispatchStore(f.Files, create: true, time: clock);
+        clock.Now = SyntheticFixture.Now;
+        Assert.Equal(new DispatchResult("claimed", 2), rejectStore.Claim(new("b", "b"), SyntheticFixture.Now, TimeSpan.FromMinutes(1), subMsExpiry));
+        clock.Now = subMsExpiry;
+        Assert.False(rejectStore.Start(2, subMsExpiry, TimeSpan.FromMinutes(1), subMsExpiry));
+
+        clock.Now = SyntheticFixture.Now;
+        Assert.Equal(new DispatchResult("claimed", 3), rejectStore.Claim(new("c", "c"), SyntheticFixture.Now, TimeSpan.FromMinutes(1), subMsExpiry));
+        Assert.True(rejectStore.Start(3, SyntheticFixture.Now, TimeSpan.FromMinutes(1), subMsExpiry));
+        clock.Now = subMsExpiry;
+        Assert.False(rejectStore.Renew(3, subMsExpiry, TimeSpan.FromMinutes(1), subMsExpiry));
+        Assert.True(rejectStore.AbandonUncertain(3, subMsExpiry));
+
+        clock.Now = SyntheticFixture.Now;
+        Assert.Equal(new DispatchResult("claimed", 4), rejectStore.Claim(new("d", "d"), SyntheticFixture.Now, TimeSpan.FromMinutes(1), subMsExpiry));
+        Assert.True(rejectStore.Start(4, SyntheticFixture.Now, TimeSpan.FromMinutes(1), subMsExpiry));
+        clock.Now = subMsExpiry;
+        Assert.False(rejectStore.Complete(4, subMsExpiry, evidence, subMsExpiry));
+    }
+
+    [Fact]
+    public void HookCleanupAutocommitAndConnectionReuseWorkAcrossLifecycle()
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var clock = new FixtureClock(start);
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+        var rejectNow = true;
+        var hookCalls = new List<string>();
+        var hooks = new DispatchStoreHooks(BeforeCommitHookEvaluate: op =>
+        {
+            hookCalls.Add(op);
+            if (rejectNow)
+                clock.Now = Expiry;
+        });
+
+        using var store = new DispatchStore(f.Files, create: true, time: clock, hooks: hooks);
+
+        // 1. Rejected Start
+        Assert.Equal(new DispatchResult("claimed", 1), store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.Equal(StartOutcome.Expired, store.Start(1, start, TimeSpan.FromMinutes(1), Expiry, CancellationToken.None));
+        Assert.True(store.IsAutocommit);
+
+        // 2. Rejected Renew
+        clock.Now = start;
+        rejectNow = false;
+        Assert.Equal(new DispatchResult("claimed", 2), store.Claim(new("b", "b"), start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.Start(2, start, TimeSpan.FromMinutes(1), Expiry));
+        rejectNow = true;
+        Assert.False(store.Renew(2, start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.IsAutocommit);
+        Assert.True(store.AbandonUncertain(2, Expiry));
+
+        // 3. Rejected Complete
+        clock.Now = start;
+        rejectNow = false;
+        Assert.Equal(new DispatchResult("claimed", 3), store.Claim(new("c", "c"), start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.Start(3, start, TimeSpan.FromMinutes(1), Expiry));
+        rejectNow = true;
+        Assert.False(store.Complete(3, start, evidence, Expiry));
+        Assert.True(store.IsAutocommit);
+        Assert.True(store.AbandonUncertain(3, Expiry));
+
+        // 4. Succeeding full lifecycle on the same reused connection
+        clock.Now = start;
+        rejectNow = false;
+        Assert.Equal(new DispatchResult("claimed", 4), store.Claim(new("d", "d"), start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.Start(4, start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.Renew(4, start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.Complete(4, start, evidence, Expiry));
+        Assert.True(store.IsAutocommit);
+
+        // 5. Subsequent unhooked Observe must not invoke commit hook
+        var callsBeforeObserve = hookCalls.Count;
+        Assert.Null(store.Observe(start));
+        Assert.Equal(callsBeforeObserve, hookCalls.Count);
+        Assert.NotNull(store.ReadEvidence(4));
+    }
+
+    [Fact]
+    public void CommitHookCallbackExceptionRollsBackAndFailsClosedWithReusableConnection()
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var clock = new FixtureClock(start);
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+        var throwInHook = true;
+        var hooks = new DispatchStoreHooks(BeforeCommitHookEvaluate: op =>
+        {
+            if (op == "complete" && throwInHook)
+                throw new InvalidOperationException("simulated callback fault");
+        });
+
+        using var store = new DispatchStore(f.Files, create: true, time: clock, hooks: hooks);
+        Assert.Equal(new DispatchResult("claimed", 1), store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.Start(1, start, TimeSpan.FromMinutes(1), Expiry));
+
+        var ex = Assert.Throws<ProtocolException>(() => store.Complete(1, start, evidence, Expiry));
+        Assert.Equal("commit-hook-callback-failed", ex.Message);
+        Assert.True(store.IsAutocommit);
+
+        using (var reader = new DispatchStore(f.Files, create: false, readOnly: true))
+        {
+            Assert.Null(reader.ReadEvidence(1));
+            Assert.Equal(new[] { "claimed", "running", "recovery-required" }, reader.ReadHistory(1));
+        }
+
+        // Hook must be cleared and connection reusable.
+        throwInHook = false;
+        Assert.True(store.AbandonUncertain(1, start));
+        Assert.Equal(new DispatchResult("claimed", 2), store.Claim(new("b", "b"), start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.Start(2, start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.Complete(2, start, evidence, Expiry));
+        Assert.NotNull(store.ReadEvidence(2));
+    }
+
+    [Fact]
+    public void UnrelatedSqliteConstraintErrorIsNotTreatedAsHookRejection()
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var clock = new FixtureClock(start);
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+        using var store = new DispatchStore(f.Files, create: true, time: clock);
+        Assert.Equal(new DispatchResult("claimed", 1), store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.Start(1, start, TimeSpan.FromMinutes(1), Expiry));
+
+        using (var admin = OpenAdmin(f))
+        using (var cmd = admin.CreateCommand())
+        {
+            cmd.CommandText = """
+                CREATE TRIGGER block_outbox_insert
+                BEFORE INSERT ON outbox
+                BEGIN
+                  SELECT RAISE(ABORT, 'unrelated-constraint');
+                END;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        var ex = Assert.Throws<SqliteException>(() => store.Complete(1, start, evidence, Expiry));
+        Assert.Equal(19, ex.SqliteErrorCode);
+        Assert.NotEqual(531, ex.SqliteExtendedErrorCode);
+        Assert.True(store.IsAutocommit);
+
+        using var reader = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.Null(reader.ReadEvidence(1));
+        Assert.Equal(new[] { "claimed", "running" }, reader.ReadHistory(1));
+    }
+
+    [Fact]
+    public void SharedReadLockCommitBusyIsNotRetriedAndRollsBackCleanly()
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var clock = new FixtureClock(start);
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+
+        using var store = new DispatchStore(f.Files, create: true, time: clock);
+        Assert.Equal(new DispatchResult("claimed", 1), store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.Start(1, start, TimeSpan.FromMinutes(1), Expiry));
+
+        // Hold a SHARED read lock before Complete begins: COMMIT fails SQLITE_BUSY before hook evaluation,
+        // is not retried, preserves the real SQLite error message, and rolls back cleanly.
+        using (var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = f.Files.StatePath("dispatcher.db"),
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false,
+            DefaultTimeout = 3
+        }.ToString()))
+        {
+            db.Open();
+            using var tx = db.BeginTransaction(deferred: true);
+            using var cmd = db.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT COUNT(*) FROM attempts;";
+            _ = cmd.ExecuteScalar();
+
+            var ex = Assert.Throws<SqliteException>(() => store.Complete(1, start, evidence, Expiry));
+            Assert.Equal(5, ex.SqliteErrorCode);
+            Assert.False(string.IsNullOrWhiteSpace(ex.Message));
+            Assert.DoesNotContain("not an error", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.True(store.IsAutocommit);
+        }
+
+        using var reader = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.Null(reader.ReadEvidence(1));
+        Assert.DoesNotContain("qa-ready", reader.ReadHistory(1));
+    }
+
+    [Fact]
+    public async Task UncertainCommitAfterHookAllowedFailsClosedWithoutRetry()
+    {
+        using var f = new SyntheticFixture();
+        DispatchFixture.Supply(f);
+        f.Sign(f.Claims with { ExpiresAt = Expiry });
+        var clock = new FixtureClock(SyntheticFixture.Now);
+        var executor = new FixtureExecutor();
+        var hookEvaluated = false;
+        var hooks = new DispatchStoreHooks(
+            BeforeCommitHookEvaluate: op =>
+            {
+                if (op == "complete")
+                    hookEvaluated = true;
+            },
+            SimulatePostHookCommitFailure: op =>
+                op == "complete" ? (SQLitePCL.raw.SQLITE_IOERR, SQLitePCL.raw.SQLITE_IOERR, "simulated-fsync-failure") : null);
+        var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
+            executor, clock, simulation: true, ExpiryTiming, storeHooks: hooks);
+
+        var ex = await Assert.ThrowsAsync<ProtocolException>(() => service.RunOnceAsync());
+        Assert.True(hookEvaluated);
+        Assert.Equal("uncertain-commit", ex.Message);
+        Assert.Equal(1, executor.Calls);
+    }
+
+    [Fact]
+    public void RecoveryFailureDuringFollowUpPropagatesAndFailsClosed()
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var clock = new FixtureClock(start);
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+        var hooks = new DispatchStoreHooks(BeforeCommitHookEvaluate: op =>
+        {
+            if (op == "complete")
+                clock.Now = Expiry;
+        });
+
+        using var store = new DispatchStore(f.Files, create: true, time: clock, hooks: hooks);
+        Assert.Equal(new DispatchResult("claimed", 1), store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.Start(1, start, TimeSpan.FromMinutes(1), Expiry));
+
+        using (var admin = OpenAdmin(f))
+        using (var cmd = admin.CreateCommand())
+        {
+            cmd.CommandText = """
+                CREATE TRIGGER block_recovery_update
+                BEFORE UPDATE ON attempts
+                WHEN NEW.state = 'recovery-required'
+                BEGIN
+                  SELECT RAISE(ABORT, 'recovery-failed');
+                END;
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        var ex = Assert.Throws<SqliteException>(() => store.Complete(1, start, evidence, Expiry));
+        Assert.Equal(19, ex.SqliteErrorCode);
+        Assert.Contains("recovery-failed", ex.Message);
+        Assert.True(store.IsAutocommit);
+
+        using var reader = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.Null(reader.ReadEvidence(1));
+        Assert.DoesNotContain("qa-ready", reader.ReadHistory(1));
+    }
+
+    [Theory]
+    [InlineData("cancel")]
+    [InlineData("expire")]
+    public void BusyRetryIsBoundedAndStopsImmediatelyOnCancelOrExpiry(string mode)
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var clock = new FixtureClock(start);
+        using var cts = new CancellationTokenSource();
+        var busyHits = 0;
+        var hooks = new DispatchStoreHooks(
+            OnBusy: (op, attempt) =>
+            {
+                if (op is "start" or "renew" or "complete")
+                {
+                    busyHits++;
+                    if (mode == "cancel")
+                        cts.Cancel();
+                    else
+                        clock.Now = Expiry;
+                }
+            },
+            BusyTimeout: TimeSpan.FromSeconds(10),
+            MaxBusyRetries: 200);
+
+        using var store = new DispatchStore(f.Files, create: true, time: clock, hooks: hooks);
+        Assert.Equal(new DispatchResult("claimed", 1), store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry));
+
+        using var lockScope = LockDatabase(f);
+        var sw = global::System.Diagnostics.Stopwatch.StartNew();
+        var ex = Assert.Throws<SqliteException>(() => store.Start(1, start, TimeSpan.FromMinutes(1), Expiry, cts.Token));
+        sw.Stop();
+        Assert.Equal(5, ex.SqliteErrorCode);
+        Assert.True(busyHits <= 2);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1), $"Busy retry did not stop immediately: {sw.Elapsed}");
+    }
+
+    [Fact]
+    public void PersistedGrantExpiryIsImmutableAndCapsLeasesAgainstCallerExtension()
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var grant = start.AddSeconds(30);
+        var later = start.AddHours(2);
+        var clock = new FixtureClock(start);
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+
+        using (var store = new DispatchStore(f.Files, create: true, time: clock))
+        {
+            Assert.Equal("claimed", store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(10), grant).Status);
+            Assert.Equal(grant.UtcTicks, ReadGrantTicks(f, 1));
+            Assert.Equal(grant.UtcTicks, ReadDeadlineTicks(f, 1));
+
+            // Passing a later notAfter must not extend grant or lease deadline.
+            Assert.True(store.Start(1, start, TimeSpan.FromMinutes(10), later));
+            Assert.Equal(grant.UtcTicks, ReadGrantTicks(f, 1));
+            Assert.Equal(grant.UtcTicks, ReadDeadlineTicks(f, 1));
+
+            clock.Now = start.AddSeconds(10);
+            Assert.True(store.Renew(1, clock.Now, TimeSpan.FromMinutes(10), later));
+            Assert.Equal(grant.UtcTicks, ReadGrantTicks(f, 1));
+            Assert.Equal(grant.UtcTicks, ReadDeadlineTicks(f, 1));
+
+            // Direct SQL mutation of persisted grant_expires_utc_ticks must fail via trigger.
+            using (var admin = OpenAdmin(f))
+            using (var cmd = admin.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE attempts SET grant_expires_utc_ticks = $later WHERE fence = 1;";
+                cmd.Parameters.AddWithValue("$later", later.UtcTicks);
+                var triggerEx = Assert.Throws<SqliteException>(() => cmd.ExecuteNonQuery());
+                Assert.Contains("grant-expiry-immutable", triggerEx.Message);
+            }
+
+            // Reaching persisted grant fails closed even if caller passes a later notAfter.
+            clock.Now = grant;
+            Assert.False(store.Complete(1, grant, evidence, later));
+        }
+
+        using var reader = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.Null(reader.ReadEvidence(1));
+        Assert.Equal(new[] { "claimed", "running", "heartbeat", "recovery-required" }, reader.ReadHistory(1));
+    }
+
+    [Theory]
+    [InlineData("start")]
+    [InlineData("renew")]
+    [InlineData("complete")]
+    [InlineData("commit-hook")]
+    [InlineData("reopen")]
+    public void ClockRegressionFailsClosedAcrossOperationsAndReopen(string stage)
+    {
+        using var f = new SyntheticFixture();
+        var t0 = SyntheticFixture.Now.AddMinutes(5);
+        var clock = new FixtureClock(t0);
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+        var hooks = stage == "commit-hook"
+            ? new DispatchStoreHooks(BeforeCommitHookEvaluate: op =>
+            {
+                if (op == "complete")
+                    clock.Now = t0.AddTicks(-1);
+            })
+            : null;
+
+        using (var store = new DispatchStore(f.Files, create: true, time: clock, hooks: hooks))
+        {
+            Assert.Equal("claimed", store.Claim(new("a", "a"), t0, TimeSpan.FromMinutes(10), Expiry).Status);
+            if (stage == "start")
+            {
+                clock.Now = t0.AddTicks(-1);
+                Assert.Equal(StartOutcome.ClockRegression, store.Start(1, clock.Now, TimeSpan.FromMinutes(10), Expiry, CancellationToken.None));
+                Assert.Equal(new[] { "claimed", "recovery-required" }, store.ReadHistory(1));
+                return;
+            }
+
+            Assert.True(store.Start(1, t0, TimeSpan.FromMinutes(10), Expiry));
+            if (stage == "renew")
+            {
+                clock.Now = t0.AddTicks(-1);
+                Assert.False(store.Renew(1, clock.Now, TimeSpan.FromMinutes(10), Expiry));
+                Assert.Equal(new[] { "claimed", "running", "recovery-required" }, store.ReadHistory(1));
+                return;
+            }
+
+            if (stage == "complete")
+            {
+                clock.Now = t0.AddTicks(-1);
+                Assert.False(store.Complete(1, clock.Now, evidence, Expiry));
+                Assert.Null(store.ReadEvidence(1));
+                Assert.Equal(new[] { "claimed", "running", "recovery-required" }, store.ReadHistory(1));
+                return;
+            }
+
+            if (stage == "commit-hook")
+            {
+                Assert.False(store.Complete(1, t0, evidence, Expiry));
+                Assert.Null(store.ReadEvidence(1));
+                Assert.Equal(new[] { "claimed", "running", "recovery-required" }, store.ReadHistory(1));
+                return;
+            }
+        }
+
+        // Cross-restart persisted last_observed_utc_ticks regression.
+        clock.Now = t0.AddTicks(-1);
+        using var reopened = new DispatchStore(f.Files, create: false, time: clock);
+        Assert.False(reopened.Complete(1, clock.Now, evidence, Expiry));
+        Assert.Null(reopened.ReadEvidence(1));
+        Assert.Equal(new[] { "claimed", "running", "recovery-required" }, reopened.ReadHistory(1));
+    }
+
+    [Fact]
+    public void LegacyPhase2ADatabasePreservesHistoryAndFailsClosedOnActiveMissingGrants()
+    {
+        var now = SyntheticFixture.Now;
+        var validQa = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+        var legacyRecovery = ProtocolJson.Write(CodexMockEvidence.Failed("timed-out", 1));
+
+        // 1. Historical qa-ready legacy DB: readable read-only, replay preserved, new claim does not invent grant for fence 1.
+        using (var f = new SyntheticFixture())
+        {
+            CreateLegacyPhase2ADb(f, "qa-ready", now.AddHours(1).ToUnixTimeMilliseconds(), validQa);
+            using (var ro = new DispatchStore(f.Files, create: false, readOnly: true))
+            {
+                Assert.NotNull(ro.ReadEvidence(1));
+                Assert.Null(ro.ReadRecoveryDiagnostic(1));
+                Assert.Equal(new[] { "claimed", "running", "qa-ready" }, ro.ReadHistory(1));
+            }
+            using (var cliOut = new StringWriter())
+            {
+                Assert.Equal(0, DispatchCli.Run(["evidence", f.Root, "1"], cliOut));
+            }
+
+            using (var rw = new DispatchStore(f.Files, create: true, time: new FixtureClock(now)))
+            {
+                Assert.Equal(new DispatchResult("duplicate", 1), rw.Claim(new("legacy-key", "legacy-logical"), now, TimeSpan.FromMinutes(1), Expiry));
+                Assert.Null(ReadGrantTicks(f, 1));
+                Assert.Equal(new DispatchResult("claimed", 2), rw.Claim(new("new-key", "new-logical"), now, TimeSpan.FromMinutes(1), Expiry));
+                Assert.Equal(Expiry.UtcTicks, ReadGrantTicks(f, 2));
+                Assert.Null(ReadGrantTicks(f, 1));
+            }
+        }
+
+        // 2. Active legacy claimed row missing grant authority fails closed to recovery-required.
+        using (var f = new SyntheticFixture())
+        {
+            CreateLegacyPhase2ADb(f, "claimed", now.AddHours(1).ToUnixTimeMilliseconds(), null);
+            using var rw = new DispatchStore(f.Files, create: false, time: new FixtureClock(now));
+            Assert.False(rw.Start(1, now, TimeSpan.FromMinutes(1), Expiry));
+            Assert.Equal(new[] { "claimed", "recovery-required" }, rw.ReadHistory(1));
+        }
+
+        // 3. Active legacy running row missing grant authority fails closed on Renew & Complete; AbandonUncertain works.
+        using (var f = new SyntheticFixture())
+        {
+            CreateLegacyPhase2ADb(f, "running", now.AddHours(1).ToUnixTimeMilliseconds(), null);
+            using var rw = new DispatchStore(f.Files, create: false, time: new FixtureClock(now));
+            Assert.False(rw.Renew(1, now, TimeSpan.FromMinutes(1), Expiry));
+            Assert.False(rw.Complete(1, now, validQa, Expiry));
+            Assert.Null(rw.ReadEvidence(1));
+            Assert.Equal(new[] { "claimed", "running", "recovery-required" }, rw.ReadHistory(1));
+            Assert.True(rw.AbandonUncertain(1, now));
+        }
+
+        // 4. Legacy recovery-required row in outbox must NOT be exposed as QA evidence.
+        using (var f = new SyntheticFixture())
+        {
+            CreateLegacyPhase2ADb(f, "recovery-required", now.AddHours(1).ToUnixTimeMilliseconds(), legacyRecovery);
+            using var ro = new DispatchStore(f.Files, create: false, readOnly: true);
+            Assert.Null(ro.ReadEvidence(1));
+            using var cliOut = new StringWriter();
+            Assert.Equal(1, DispatchCli.Run(["evidence", f.Root, "1"], cliOut));
+            Assert.Equal("blocked: evidence-not-found", cliOut.ToString().Trim());
+        }
+
+        // 5. Tampered outbox row on qa-ready attempt fails validation.
+        using (var f = new SyntheticFixture())
+        {
+            CreateLegacyPhase2ADb(f, "qa-ready", now.AddHours(1).ToUnixTimeMilliseconds(), legacyRecovery);
+            using var ro = new DispatchStore(f.Files, create: false, readOnly: true);
+            Assert.Equal("evidence-not-public", Assert.Throws<ProtocolException>(() => ro.ReadEvidence(1)).Message);
+        }
+    }
+
+    [Fact]
+    public void RecoveryDiagnosticsAreIsolatedValidatedAndPreservedAfterExpire()
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var diagBytes = ProtocolJson.Write(CodexMockEvidence.Failed("timed-out", 1));
+        var qaMockBytes = ProtocolJson.Write(new CodexMockEvidence(1, "codex-mock", "qa-ready", "completed", 1, 0, null, 1, 1, null));
+        var qaFakeBytes = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+
+        using var store = new DispatchStore(f.Files, create: true);
+        Assert.Equal("claimed", store.Claim(new("a", "a"), start, TimeSpan.FromSeconds(5), Expiry).Status);
+        Assert.True(store.Start(1, start, TimeSpan.FromSeconds(5), Expiry));
+
+        // Reject forged/mismatched diagnostics.
+        Assert.Equal("evidence-not-public", Assert.Throws<ProtocolException>(() => store.RequireRecovery(1, start, qaMockBytes)).Message);
+        Assert.Equal("evidence-not-public", Assert.Throws<ProtocolException>(() => store.RequireRecovery(1, start, qaFakeBytes)).Message);
+        Assert.Equal("evidence-not-public", Assert.Throws<ProtocolException>(() => store.RequireRecovery(1, start, "{}"u8.ToArray())).Message);
+
+        // Expire transitions fence 1 to recovery-required first.
+        Assert.Equal(new DispatchResult("recovery-required", 1), store.Observe(start.AddSeconds(10)));
+        Assert.Equal(new[] { "claimed", "running", "recovery-required" }, store.ReadHistory(1));
+
+        // RequireRecovery still persists validated bounded diagnostic without duplicating history.
+        Assert.True(store.RequireRecovery(1, start.AddSeconds(10), diagBytes));
+        Assert.Equal(new[] { "claimed", "running", "recovery-required" }, store.ReadHistory(1));
+        Assert.Null(store.ReadEvidence(1));
+        var diag = Assert.IsType<DiagnosticEntry>(store.ReadRecoveryDiagnostic(1));
+        Assert.Equal("recovery-a", diag.Id);
+        Assert.Equal("timed-out", CodexMockEvidence.Read(diag.Body).Reason);
+
+        // AbandonUncertain keeps diagnostic readable while QA evidence remains null.
+        Assert.True(store.AbandonUncertain(1, start.AddSeconds(11)));
+        Assert.NotNull(store.ReadRecoveryDiagnostic(1));
+        Assert.Null(store.ReadEvidence(1));
+
+        // Stale or nonexistent fences cannot write recovery diagnostics.
+        Assert.False(store.RequireRecovery(1, start.AddSeconds(12), diagBytes));
+        Assert.False(store.RequireRecovery(99, start.AddSeconds(12), diagBytes));
+
+        // Claimed (unstarted) fence cannot write recovery diagnostic.
+        Assert.Equal(new DispatchResult("claimed", 2), store.Claim(new("b", "b"), start.AddSeconds(12), TimeSpan.FromMinutes(1), Expiry));
+        Assert.False(store.RequireRecovery(2, start.AddSeconds(12), diagBytes));
+        Assert.Null(store.ReadRecoveryDiagnostic(2));
+    }
+
+    [Fact]
+    public void DocumentedResidualPostHookWindowPermitsPostExpiryVisibilityOfHookAuthorizedCommit()
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var clock = new FixtureClock(Expiry.AddTicks(-1));
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+        var hooks = new DispatchStoreHooks(AfterCommitSuccess: op =>
+        {
+            if (op == "complete")
+                clock.Now = Expiry; // Simulates OS scheduling / fsync completing after hook returned 0.
+        });
+
+        using var store = new DispatchStore(f.Files, create: true, time: clock, hooks: hooks);
+        Assert.Equal("claimed", store.Claim(new("a", "a"), clock.Now, TimeSpan.FromMinutes(1), Expiry).Status);
+        Assert.True(store.Start(1, clock.Now, TimeSpan.FromMinutes(1), Expiry));
+        Assert.True(store.Complete(1, clock.Now, evidence, Expiry));
+        Assert.True(clock.Now >= Expiry);
+
+        using var reader = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.NotNull(reader.ReadEvidence(1));
+    }
+
+    private static SqliteConnection OpenAdmin(SyntheticFixture f)
+    {
+        var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = f.Files.StatePath("dispatcher.db"),
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Pooling = false,
+            DefaultTimeout = 3
+        }.ToString());
+        db.Open();
+        return db;
+    }
+
+    private static long? ReadGrantTicks(SyntheticFixture f, long fence) => ReadNullableLong(f, "grant_expires_utc_ticks", fence);
+    private static long? ReadDeadlineTicks(SyntheticFixture f, long fence) => ReadNullableLong(f, "deadline_utc_ticks", fence);
+
+    private static long? ReadNullableLong(SyntheticFixture f, string column, long fence)
+    {
+        using var db = OpenAdmin(f);
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = $"SELECT {column} FROM attempts WHERE fence = $fence;";
+        cmd.Parameters.AddWithValue("$fence", fence);
+        var value = cmd.ExecuteScalar();
+        return value is null or DBNull ? null : (long)value;
+    }
+
+    private static void CreateLegacyPhase2ADb(SyntheticFixture f, string state, long deadlineMs, byte[]? outboxPayload)
+    {
+        using var initial = f.Files.OpenStateFile("dispatcher.db", FileShare.ReadWrite);
+        initial.Dispose();
+        using var db = OpenAdmin(f);
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE attempts (
+              fence INTEGER PRIMARY KEY AUTOINCREMENT,
+              task_key TEXT NOT NULL UNIQUE,
+              logical_key TEXT NOT NULL UNIQUE,
+              state TEXT NOT NULL CHECK (state IN ('claimed','running','recovery-required','qa-ready','abandoned')),
+              deadline INTEGER NOT NULL
+            );
+            CREATE UNIQUE INDEX one_active ON attempts ((1))
+              WHERE state IN ('claimed', 'running', 'recovery-required');
+            CREATE TABLE history (
+              event INTEGER PRIMARY KEY AUTOINCREMENT,
+              fence INTEGER NOT NULL REFERENCES attempts(fence),
+              state TEXT NOT NULL,
+              at_utc_ms INTEGER NOT NULL
+            );
+            CREATE TABLE outbox (
+              fence INTEGER PRIMARY KEY REFERENCES attempts(fence),
+              evidence_id TEXT NOT NULL UNIQUE,
+              payload BLOB NOT NULL
+            );
+            """;
+        cmd.ExecuteNonQuery();
+
+        using var insert = db.CreateCommand();
+        insert.CommandText = """
+            INSERT INTO attempts (fence, task_key, logical_key, state, deadline)
+            VALUES (1, 'legacy-key', 'legacy-logical', $state, $deadline);
+            INSERT INTO history (fence, state, at_utc_ms) VALUES (1, 'claimed', $at);
+            """;
+        insert.Parameters.AddWithValue("$state", state);
+        insert.Parameters.AddWithValue("$deadline", deadlineMs);
+        insert.Parameters.AddWithValue("$at", SyntheticFixture.Now.ToUnixTimeMilliseconds());
+        insert.ExecuteNonQuery();
+
+        if (state is "running" or "qa-ready" or "recovery-required")
+        {
+            using var h = db.CreateCommand();
+            h.CommandText = "INSERT INTO history (fence, state, at_utc_ms) VALUES (1, 'running', $at);";
+            h.Parameters.AddWithValue("$at", SyntheticFixture.Now.ToUnixTimeMilliseconds());
+            h.ExecuteNonQuery();
+        }
+        if (state is "qa-ready" or "recovery-required")
+        {
+            using var h = db.CreateCommand();
+            h.CommandText = "INSERT INTO history (fence, state, at_utc_ms) VALUES (1, $state, $at);";
+            h.Parameters.AddWithValue("$state", state);
+            h.Parameters.AddWithValue("$at", SyntheticFixture.Now.ToUnixTimeMilliseconds());
+            h.ExecuteNonQuery();
+        }
+        if (outboxPayload is not null)
+        {
+            using var o = db.CreateCommand();
+            o.CommandText = "INSERT INTO outbox (fence, evidence_id, payload) VALUES (1, 'qa-legacy-key', $payload);";
+            o.Parameters.AddWithValue("$payload", outboxPayload);
+            o.ExecuteNonQuery();
         }
     }
 

@@ -183,22 +183,23 @@ public sealed class DispatchTests
     {
         using var f = new SyntheticFixture();
         var now = SyntheticFixture.Now;
+        var expiry = now.AddMinutes(10);
         using (var store = new DispatchStore(f.Files, create: true))
         {
-            Assert.Equal(new DispatchResult("claimed", 1), store.Claim(new("aaa", "aa"), now, TimeSpan.FromSeconds(5)));
+            Assert.Equal(new DispatchResult("claimed", 1), store.Claim(new("aaa", "aa"), now, TimeSpan.FromSeconds(5), expiry));
             Assert.True(store.Start(1, now));
         }
 
         using var reopened = new DispatchStore(f.Files, create: false);
         var later = now.AddSeconds(6);
         Assert.Equal(new DispatchResult("recovery-required", 1),
-            reopened.Claim(new("bbb", "bb"), later, TimeSpan.FromSeconds(5)));
+            reopened.Claim(new("bbb", "bb"), later, TimeSpan.FromSeconds(5), expiry));
         Assert.False(reopened.Complete(1, later, DispatchEvidence.FromResult(new FakeExecutor().Execute())));
         Assert.Null(reopened.ReadEvidence(1));
         Assert.True(reopened.AbandonUncertain(1, later));
-        Assert.Equal(new DispatchResult("duplicate", 1), reopened.Claim(new("aaa", "aa"), later, TimeSpan.FromSeconds(5)));
-        Assert.Equal(new DispatchResult("revision-conflict", 1), reopened.Claim(new("different", "aa"), later, TimeSpan.FromSeconds(5)));
-        Assert.Equal(new DispatchResult("claimed", 2), reopened.Claim(new("bbb", "bb"), later, TimeSpan.FromSeconds(5)));
+        Assert.Equal(new DispatchResult("duplicate", 1), reopened.Claim(new("aaa", "aa"), later, TimeSpan.FromSeconds(5), expiry));
+        Assert.Equal(new DispatchResult("revision-conflict", 1), reopened.Claim(new("different", "aa"), later, TimeSpan.FromSeconds(5), expiry));
+        Assert.Equal(new DispatchResult("claimed", 2), reopened.Claim(new("bbb", "bb"), later, TimeSpan.FromSeconds(5), expiry));
     }
 
     private static DispatchService Service(SyntheticFixture f, IAgentExecutor executor, TimeProvider clock) =>

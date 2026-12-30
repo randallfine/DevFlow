@@ -115,7 +115,7 @@ internal static class DispatchCli
     {
         using var store = new DispatchStore(files, create: false, readOnly: true);
         var evidence = store.ReadEvidence(fence) ?? throw new ProtocolException("evidence-not-found");
-        output.WriteLine(Encoding.UTF8.GetString(OutboxEvidence.Normalize(evidence.Body)));
+        output.WriteLine(Encoding.UTF8.GetString(OutboxEvidence.Normalize(evidence.Body, "qa-ready")));
         return 0;
     }
 

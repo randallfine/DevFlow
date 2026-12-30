@@ -52,7 +52,18 @@ stateDiagram-v2
  QaReady --> QaReady: duplicate replay blocked
 ```
 
-The lease clock governs ownership, while the remaining approved interval and absolute grant expiry bound Start, launch, execution and publication even when the lease renews. A late result cannot become QA-ready at or after expiry or cancellation. Recovery preserves the attempt and never retries that revision. Current recovery handles fake and mock effects only. A live launcher would also need independently enforced termination verification and signed recovery for uncertain real effects. The dispatcher does not claim exactly-once external effects.
+The lease clock governs ownership, while the earliest signed task or grant expiry (persisted tick-exact and immutable per attempt, never extended by caller inputs or renewals) bounds `Start`, launch, execution, lease renewal, and `Complete`. For the mock-only MVP (Option 1), `Start`, `Renew`, and `Complete` perform both fresh in-transaction checks and a final `sqlite3_commit_hook` check against the persisted grant expiry, prior lease deadline, cancellation, nondecreasing observed time, and fence/state. At exact expiry or later at either check, the transaction aborts atomically with no successful transition or QA outbox row from the rejected transaction. Callback exceptions, unrelated SQLite errors, uncertain commits, detected clock regressions, and follow-up recovery failures fail closed without retrying the executor or an ambiguous commit.
+
+Residual timing limitations accepted for the mock-only MVP (these exceptions do **not** authorize live provider execution, paid usage, or real repository enrollment):
+
+- **Post-hook commit/durability window**: a commit authorized by `sqlite3_commit_hook` strictly before expiry may finish OS scheduling, SQLite commit finalization, or `fsync` and become durable or visible after expiry. Hook-authorized commits must not be described as proven durable before expiry.
+- **Process-entry gap**: OS scheduling between pre-launch checks and child-process entry cannot be eliminated in user space.
+- **Best-effort termination gap**: cooperative cancellation and `Process.Kill` / `WaitForExit` do not guarantee instantaneous external process termination.
+- **Clock trust and cross-restart limitations**: DevFlow maintains nondecreasing observed time within an attempt (in memory and persisted per attempt) and fails closed on detected backward clock regression, but still trusts the host UTC clock across restarts, before first observation, and against external clock skew.
+
+Bounded failure diagnostics for `recovery-required` attempts are stored in a separate `recovery_diagnostics` table with store-level access only (no new CLI command) and are never written to the QA `outbox`. `ReadEvidence` and `dispatch evidence` join against `qa-ready` attempts, validate outcome and identity, and never expose legacy recovery rows as QA evidence. Properly hook-authorized `qa-ready` evidence remains readable after grant expiry for manual QA review. Legacy Phase 2A historical `qa-ready` and replay records are preserved without inventing grant authority, while active legacy attempts missing grant authority fail closed to `recovery-required`.
+
+Recovery preserves the attempt and never retries that revision. Current recovery handles fake and mock effects only. Standing blockers remain included-only spend assurance, independent OS process-tree/credential/input/transport isolation, and explicit owner live admission. The dispatcher does not claim exactly-once external effects.
 
 ## Reproduce
 
