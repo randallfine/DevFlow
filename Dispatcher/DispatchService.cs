@@ -66,13 +66,14 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
         if (claim.Status != "claimed" || claim.Fence is not { } fence)
             return claim;
 
+        var afterClaim = MaxObserved(before.ObservedAt, store.GetHighWater(fence));
         DispatchPreflight current;
         DateTimeOffset expiry;
         DateTimeOffset postPreflight;
         try
         {
             current = Preflight();
-            Contract.Require(current.ObservedAt >= before.ObservedAt, "clock-regression");
+            Contract.Require(current.ObservedAt >= afterClaim, "clock-regression");
             Contract.Require(before.Settings == current.Settings && before.Task.ExecutionKey == current.Task.ExecutionKey &&
                 before.Task.Approval.ApprovalId == current.Task.Approval.ApprovalId &&
                 before.ReceiptDigest == current.ReceiptDigest && before.Review == current.Review, "dispatch-preflight-changed");
@@ -87,7 +88,8 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
         }
         catch
         {
-            store.CancelBeforeStart(fence, before.ObservedAt);
+            if (!store.IsPoisoned)
+                store.CancelBeforeStart(fence, MaxObserved(afterClaim, store.GetHighWater(fence)));
             throw;
         }
 
@@ -104,8 +106,9 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
                 return new("recovery-required", fence);
         }
 
+        var afterStart = MaxObserved(postPreflight, store.GetHighWater(fence));
         return await Execute(store, fence, current.Review, current.Review?.Timeout ?? limits.DefaultTimeout, expiry,
-            postPreflight, cancellationToken);
+            afterStart, cancellationToken);
     }
 
     private async Task<DispatchResult> Execute(IDispatchStore store, long fence, ApprovedReview? review,
@@ -179,6 +182,7 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
 
                 if (!renewed)
                 {
+                    lastObserved = MaxObserved(lastObserved, store.GetHighWater(fence));
                     var afterRenew = time.GetUtcNow();
                     if (afterRenew < lastObserved)
                         regressed = true;
@@ -188,6 +192,8 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
                     stop.Cancel();
                     break;
                 }
+
+                lastObserved = MaxObserved(lastObserved, store.GetHighWater(fence));
             }
 
             result = stop.IsCancellationRequested ? await AwaitStopped(running) : await running;
@@ -232,8 +238,27 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
                 return new("recovery-required", fence);
             }
 
-            // Store exceptions (callback failure, unrelated SQLite error, uncertain commit, recovery failure) propagate fail-closed.
-            if (!store.Complete(fence, lastObserved, evidence, expiry, stop.Token))
+            // Store exceptions (callback failure, rollback failure, unrelated SQLite error) propagate fail-closed.
+            // On uncertain commit (original connection already poisoned & closed), reconcile on a fresh independent connection.
+            bool completed;
+            try
+            {
+                completed = store.Complete(fence, lastObserved, evidence, expiry, stop.Token);
+            }
+            catch (ProtocolException uncertain) when (uncertain.Message == "uncertain-commit")
+            {
+                byte[]? diag = result.Mock is { MockInvocations: 1 }
+                    ? ProtocolJson.Write(CodexMockEvidence.Failed(cancellationToken.IsCancellationRequested ? "cancelled" : "timed-out", 1))
+                    : null;
+                var reconciled = DispatchStore.ReconcileUncertainCompletion(files, fence, evidence, lastObserved, time, diag);
+                if (reconciled.Status == CommitReconciliationStatus.CommittedVerified)
+                    return new("qa-ready", fence);
+                if (reconciled.Status == CommitReconciliationStatus.RolledBackRecovered)
+                    return new("recovery-required", fence);
+                throw;
+            }
+
+            if (!completed)
             {
                 if (result.Mock is { MockInvocations: 1 })
                 {
@@ -250,6 +275,9 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
             stop.Cancel();
         }
     }
+
+    private static DateTimeOffset MaxObserved(DateTimeOffset current, DateTimeOffset? candidate) =>
+        candidate is { } high && high > current ? high : current;
 
     private static DateTimeOffset EffectiveExpiry(DispatchPreflight preflight) =>
         preflight.Review is { } review && review.ExpiresAt < preflight.Task.Approval.ExpiresAt
