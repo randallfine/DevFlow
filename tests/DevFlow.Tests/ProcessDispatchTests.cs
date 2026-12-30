@@ -59,6 +59,135 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
         output.WriteLine("worker killed after fake entry; restart=recovery-required; owner acknowledgement=abandoned-no-retry; replay=duplicate; outbox=absent");
     }
 
+    [Theory]
+    [InlineData("start", "regressed")]
+    [InlineData("start", "forward")]
+    [InlineData("renew", "regressed")]
+    [InlineData("renew", "forward")]
+    public async Task ProcessKillBeforeHighWaterFinalizePermanentlyRequiresRecovery(string operation, string reopenClock)
+    {
+        using var f = new SyntheticFixture();
+        DispatchFixture.Supply(f);
+        var grantExpiry = SyntheticFixture.Now.AddMinutes(30);
+        f.Sign(f.Claims with { ExpiresAt = grantExpiry });
+
+        using var worker = StartHighWaterWorker(f.Root, operation);
+        try
+        {
+            await WaitForFile(worker, f.Root, $"hw-{operation}-pending");
+            worker.Kill(entireProcessTree: true);
+            Assert.True(worker.WaitForExit(5000));
+        }
+        finally { Stop(worker); }
+
+        // On disk immediately after SIGKILL: high_water_pending = 1 and state = 'running'.
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+        {
+            DataSource = f.Files.StatePath("dispatcher.db"),
+            Mode = Microsoft.Data.Sqlite.SqliteOpenMode.ReadOnly,
+            Pooling = false,
+            DefaultTimeout = 3
+        }.ToString()))
+        {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "SELECT state, high_water_pending, high_water_token FROM attempts WHERE fence = 1;";
+            using var row = cmd.ExecuteReader();
+            Assert.True(row.Read());
+            Assert.Equal("running", row.GetString(0));
+            Assert.Equal(1L, row.GetInt64(1));
+            Assert.StartsWith(operation + ":1:", row.GetString(2));
+        }
+
+        // Reopen at either regressed t+2 or forward t+10: pending attempt must permanently require recovery (no retry).
+        var reopenAt = reopenClock == "regressed"
+            ? SyntheticFixture.Now.AddSeconds(2)
+            : SyntheticFixture.Now.AddSeconds(10);
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+        using (var reopened = new DispatchStore(f.Files, create: false, time: new FixtureClock(reopenAt)))
+        {
+            Assert.False(reopened.Renew(1, reopenAt, TimeSpan.FromMinutes(1), grantExpiry));
+            Assert.False(reopened.Complete(1, reopenAt, evidence, grantExpiry));
+            Assert.Null(reopened.ReadEvidence(1));
+            Assert.Equal("recovery-required", reopened.ReadHistory(1)[^1]);
+        }
+
+        using var cliOut = new StringWriter();
+        Assert.Equal(1, DispatchCli.Run(["evidence", f.Root, "1"], cliOut));
+        Assert.Equal("blocked: evidence-not-found", cliOut.ToString().Trim());
+
+        using var recoverOut = new StringWriter();
+        Assert.Equal(0, DispatchCli.Run(["recover", f.Root, "1", "acknowledge-no-retry"], recoverOut));
+        Assert.Contains("abandoned-no-retry", recoverOut.ToString());
+
+        var executor = new FixtureExecutor();
+        var replay = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
+            executor, new FixtureClock(reopenAt), simulation: true);
+        Assert.Equal(new DispatchResult("duplicate", 1), replay.RunOnce());
+        Assert.Equal(0, executor.Calls);
+        output.WriteLine($"killed after {operation} Tx1; reopen={reopenClock} -> high_water_pending=1 forced recovery-required; outbox absent; replay=duplicate");
+    }
+
+    // Exercised only by ProcessKillBeforeHighWaterFinalizePermanentlyRequiresRecovery above.
+    [Fact]
+    public void SyntheticHighWaterCrashWorker()
+    {
+        var root = Environment.GetEnvironmentVariable("DEVFLOW_TEST_HW_ROOT");
+        if (root is null)
+            return;
+
+        var operation = Environment.GetEnvironmentVariable("DEVFLOW_TEST_HW_OP")!;
+        var files = new OwnerFiles(root);
+        var baseTime = SyntheticFixture.Now;
+        var expiry = baseTime.AddMinutes(30);
+        var clock = new FixtureClock(baseTime);
+        var hooks = new DispatchStoreHooks(
+            BeforeCommitHookEvaluate: op =>
+            {
+                if (op == operation)
+                    clock.Now = baseTime.AddSeconds(8);
+            },
+            AfterFirstCommitBeforeFinalize: op =>
+            {
+                if (op == operation)
+                {
+                    File.WriteAllText(Path.Combine(root, $"hw-{operation}-pending"), "ready");
+                    Thread.Sleep(TimeSpan.FromSeconds(30));
+                }
+            });
+
+        using var store = new DispatchStore(files, create: true, time: clock, hooks: hooks);
+        var settings = DispatchSettings.Read(files);
+        var verified = ApprovalGate.Verify(files.Read("envelope.json"), files, baseTime, settings.OwnerKeySha256);
+        var identity = DispatchIdentity.From(verified);
+        Assert.Equal(new DispatchResult("claimed", 1), store.Claim(identity, baseTime, TimeSpan.FromMinutes(1), expiry));
+        if (operation == "start")
+        {
+            _ = store.Start(1, baseTime, TimeSpan.FromMinutes(1), expiry, CancellationToken.None);
+        }
+        else
+        {
+            Assert.True(store.Start(1, baseTime, TimeSpan.FromMinutes(1), expiry));
+            clock.Now = baseTime.AddSeconds(1);
+            _ = store.Renew(1, clock.Now, TimeSpan.FromMinutes(1), expiry);
+        }
+    }
+
+    private static Process StartHighWaterWorker(string root, string operation)
+    {
+        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+        {
+            RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        foreach (var arg in new[] { "vstest", typeof(ProcessDispatchTests).Assembly.Location,
+            "/TestCaseFilter:FullyQualifiedName=DevFlow.Tests.ProcessDispatchTests.SyntheticHighWaterCrashWorker",
+            "/Logger:console;verbosity=quiet" })
+            start.ArgumentList.Add(arg);
+        start.Environment["DEVFLOW_TEST_HW_ROOT"] = root;
+        start.Environment["DEVFLOW_TEST_HW_OP"] = operation;
+        return Process.Start(start)!;
+    }
+
     // Exercised only by the two subprocess tests above. No fixture IDs, keys, or output are shared with live validation.
     [Fact]
     public void SyntheticDispatchWorker()

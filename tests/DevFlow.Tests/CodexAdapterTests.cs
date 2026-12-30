@@ -221,10 +221,12 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
     [InlineData(9, false, "abandoned")]
     [InlineData(10, false, "recovery-required")]
     [InlineData(11, false, "recovery-required")]
-    [InlineData(12, true, "recovery-required")]
-    [InlineData(13, true, "recovery-required")]
+    [InlineData(12, false, "recovery-required")]
+    [InlineData(13, false, "recovery-required")]
     [InlineData(14, true, "recovery-required")]
-    [InlineData(15, true, "qa-ready")]
+    [InlineData(15, true, "recovery-required")]
+    [InlineData(16, true, "recovery-required")]
+    [InlineData(17, true, "qa-ready")]
     public async Task EarlierCodexGrantExpiryGovernsStartLaunchAndPublication(int jumpRead, bool expectedCall, string finalState)
     {
         using var f = new SyntheticFixture();
@@ -237,7 +239,7 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
         {
             var index = reads++;
             if (finalState == "qa-ready")
-                return index >= 12 ? grantExpiry.AddTicks(-1) : grantExpiry.AddSeconds(-10);
+                return index >= 14 ? grantExpiry.AddTicks(-1) : grantExpiry.AddSeconds(-10);
             return index >= jumpRead ? grantExpiry : grantExpiry.AddSeconds(-10);
         });
         var timing = new DispatchTiming(TimeSpan.FromHours(2), TimeSpan.FromHours(2),
@@ -313,7 +315,7 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
         var start = grantExpiry.AddMilliseconds(-450);
         var clock = new CallbackClock(() =>
         {
-            if (reads++ < 10)
+            if (reads++ < 12)
                 return start;
             origin ??= Stopwatch.GetTimestamp();
             return start + Stopwatch.GetElapsedTime(origin.Value);
