@@ -1,5 +1,6 @@
 using DevFlow.Dispatcher;
 using DevFlow.Protocol;
+using Microsoft.Data.Sqlite;
 
 namespace DevFlow.Tests;
 
@@ -269,6 +270,260 @@ public sealed class LeaseTests
         Assert.Equal(1, executor.Calls);
         using var store = new DispatchStore(f.Files, create: false, readOnly: true);
         Assert.Null(store.ReadEvidence(1));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task CompleteRechecksTimeInsideSqliteTransactionAfterLockContentionCrossesExpiry(int ticksPast)
+    {
+        using var f = new SyntheticFixture();
+        DispatchFixture.Supply(f);
+        f.Sign(f.Claims with { ExpiresAt = Expiry });
+        var clock = new FixtureClock(Expiry.AddSeconds(-5));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executor = new GateExecutor(entered, release);
+        var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
+            executor, clock, simulation: true, ExpiryTiming);
+
+        var run = Task.Run(() => service.RunOnceAsync());
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var lockScope = LockDatabase(f);
+        release.SetResult();
+        await Task.Delay(80);
+        Assert.False(run.IsCompleted);
+
+        clock.Now = Expiry.AddTicks(ticksPast);
+        lockScope.Tx.Rollback();
+
+        Assert.Equal(new DispatchResult("recovery-required", 1), await run.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, executor.Calls);
+        Assert.Equal(new[] { "claimed", "running", "recovery-required" }, History(f));
+        using var store = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.Null(store.ReadEvidence(1));
+        Assert.Equal("approval-not-current",
+            (await Assert.ThrowsAsync<ProtocolException>(() => service.RunOnceAsync())).Message);
+        Assert.Equal(1, executor.Calls);
+    }
+
+    [Theory]
+    [InlineData("cancel")]
+    [InlineData("lease")]
+    public async Task CancellationOrLeaseExpiryDuringCompleteTransactionContentionFailsClosed(string mode)
+    {
+        using var f = new SyntheticFixture();
+        DispatchFixture.Supply(f);
+        f.Sign(f.Claims with { ExpiresAt = Expiry });
+        var clock = new FixtureClock(Expiry.AddSeconds(-30));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executor = new GateExecutor(entered, release);
+        var timing = new DispatchTiming(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(10),
+            TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(45));
+        var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
+            executor, clock, simulation: true, timing);
+
+        using var cts = new CancellationTokenSource();
+        var run = Task.Run(() => service.RunOnceAsync(cts.Token));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var lockScope = LockDatabase(f);
+        release.SetResult();
+        await Task.Delay(80);
+        Assert.False(run.IsCompleted);
+
+        if (mode == "cancel")
+            cts.Cancel();
+        else
+            clock.Now = Expiry.AddSeconds(-15);
+        lockScope.Tx.Rollback();
+
+        Assert.Equal(new DispatchResult("recovery-required", 1), await run.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, executor.Calls);
+        Assert.Equal(new[] { "claimed", "running", "recovery-required" }, History(f));
+        using var store = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.Null(store.ReadEvidence(1));
+        Assert.Equal(new DispatchResult("recovery-required", 1), await service.RunOnceAsync());
+        Assert.Equal(1, executor.Calls);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task NormalizationDelayCrossingExpiryFailsClosedWithoutOutbox(int ticksPast)
+    {
+        using var f = new SyntheticFixture();
+        DispatchFixture.Supply(f);
+        f.Sign(f.Claims with { ExpiresAt = Expiry });
+        var clock = new FixtureClock(Expiry.AddSeconds(-5));
+        var executor = new FixtureExecutor();
+        var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
+            executor, clock, simulation: true, ExpiryTiming, (bytes, outcome) =>
+            {
+                if (outcome == "qa-ready")
+                    clock.Now = Expiry.AddTicks(ticksPast);
+                return OutboxEvidence.Normalize(bytes, outcome);
+            });
+
+        Assert.Equal(new DispatchResult("recovery-required", 1), await service.RunOnceAsync());
+        Assert.Equal(1, executor.Calls);
+        Assert.Equal(new[] { "claimed", "running", "recovery-required" }, History(f));
+        using var store = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.Null(store.ReadEvidence(1));
+        Assert.Equal("approval-not-current",
+            (await Assert.ThrowsAsync<ProtocolException>(() => service.RunOnceAsync())).Message);
+        Assert.Equal(1, executor.Calls);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task StartRechecksTimeInsideSqliteTransactionAfterLockContentionCrossesExpiry(int ticksPast)
+    {
+        using var f = new SyntheticFixture();
+        DispatchFixture.Supply(f);
+        f.Sign(f.Claims with { ExpiresAt = Expiry });
+        var clock = new FixtureClock(Expiry.AddSeconds(-5));
+        var executor = new FixtureExecutor();
+        var inSecondPreflight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releasePreflight = new ManualResetEventSlim();
+        var verifies = 0;
+        var target = new FixtureTarget(() =>
+        {
+            if (++verifies == 2)
+            {
+                inSecondPreflight.SetResult();
+                Assert.True(releasePreflight.Wait(TimeSpan.FromSeconds(5)));
+            }
+        });
+        var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), target,
+            executor, clock, simulation: true, ExpiryTiming);
+
+        var run = Task.Run(() => service.RunOnceAsync());
+        await inSecondPreflight.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var lockScope = LockDatabase(f);
+        releasePreflight.Set();
+        await Task.Delay(80);
+        Assert.False(run.IsCompleted);
+        Assert.Equal(0, executor.Calls);
+
+        clock.Now = Expiry.AddTicks(ticksPast);
+        lockScope.Tx.Rollback();
+
+        var failure = await Assert.ThrowsAsync<ProtocolException>(() => run.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("approval-not-current", failure.Message);
+        Assert.Equal(0, executor.Calls);
+        Assert.Equal(new[] { "claimed", "abandoned" }, History(f));
+        using var store = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.Null(store.ReadEvidence(1));
+    }
+
+    [Fact]
+    public async Task HeartbeatChecksExpiryBeforeRenewalAndFailsClosedOnRenewContention()
+    {
+        var fastHeartbeat = new DispatchTiming(TimeSpan.FromHours(1), TimeSpan.FromHours(1),
+            TimeSpan.FromMilliseconds(50), TimeSpan.FromSeconds(45));
+
+        // 1. Already at expiry when heartbeat ticks: cancels immediately without touching SQLite Renew.
+        using (var f = new SyntheticFixture())
+        {
+            DispatchFixture.Supply(f);
+            f.Sign(f.Claims with { ExpiresAt = Expiry });
+            var clock = new FixtureClock(Expiry.AddSeconds(-5));
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var executor = new CancellableWaitExecutor(entered, cancelled);
+            var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
+                executor, clock, simulation: true, fastHeartbeat);
+
+            var run = Task.Run(() => service.RunOnceAsync());
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using var lockScope = LockDatabase(f);
+            clock.Now = Expiry;
+            // Renewal would block on lockScope; cancellation completing proves expiry was checked before Renew.
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            lockScope.Tx.Rollback();
+
+            Assert.Equal(new DispatchResult("recovery-required", 1), await run.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(new[] { "claimed", "running", "recovery-required" }, History(f));
+            using var store = new DispatchStore(f.Files, create: false, readOnly: true);
+            Assert.Null(store.ReadEvidence(1));
+        }
+
+        // 2. Clock crosses expiry while Renew is blocked acquiring the SQLite write transaction.
+        using (var f = new SyntheticFixture())
+        {
+            DispatchFixture.Supply(f);
+            f.Sign(f.Claims with { ExpiresAt = Expiry });
+            var clock = new FixtureClock(Expiry.AddSeconds(-5));
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var executor = new CancellableWaitExecutor(entered, cancelled);
+            var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
+                executor, clock, simulation: true, fastHeartbeat);
+
+            var run = Task.Run(() => service.RunOnceAsync());
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using var lockScope = LockDatabase(f);
+            await Task.Delay(110);
+            Assert.False(cancelled.Task.IsCompleted);
+
+            clock.Now = Expiry;
+            lockScope.Tx.Rollback();
+
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(new DispatchResult("recovery-required", 1), await run.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(new[] { "claimed", "running", "recovery-required" }, History(f));
+            using var store = new DispatchStore(f.Files, create: false, readOnly: true);
+            Assert.Null(store.ReadEvidence(1));
+        }
+    }
+
+    private static LockHandle LockDatabase(SyntheticFixture f)
+    {
+        var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = f.Files.StatePath("dispatcher.db"),
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false,
+            DefaultTimeout = 3
+        }.ToString());
+        db.Open();
+        return new(db, db.BeginTransaction(deferred: false));
+    }
+
+    private sealed record LockHandle(SqliteConnection Db, SqliteTransaction Tx) : IDisposable
+    {
+        public void Dispose()
+        {
+            Tx.Dispose();
+            Db.Dispose();
+        }
+    }
+
+    private sealed class GateExecutor(TaskCompletionSource entered, TaskCompletionSource release) : IAgentExecutor
+    {
+        public ExecutorCapability Capability => new FakeExecutor().Capability;
+        public int Calls { get; private set; }
+        public async Task<ExecutionResult> ExecuteAsync(ApprovedReview? review, CancellationToken token)
+        {
+            Calls++;
+            entered.SetResult();
+            await release.Task.WaitAsync(token);
+            return new FakeExecutor().Execute();
+        }
+    }
+
+    private sealed class CancellableWaitExecutor(TaskCompletionSource entered, TaskCompletionSource cancelled) : IAgentExecutor
+    {
+        public ExecutorCapability Capability => new FakeExecutor().Capability;
+        public async Task<ExecutionResult> ExecuteAsync(ApprovedReview? review, CancellationToken token)
+        {
+            entered.SetResult();
+            try { await Task.Delay(TimeSpan.FromSeconds(20), token); }
+            catch (OperationCanceledException) { cancelled.TrySetResult(); throw; }
+            return new FakeExecutor().Execute();
+        }
     }
 
     private static (DispatchService Service, FixtureExecutor Executor, SyntheticFixture F) BuildExpiry(TimeProvider clock,

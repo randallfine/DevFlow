@@ -19,14 +19,17 @@ internal sealed record DispatchIdentity(string Key, string LogicalKey)
 
 internal sealed record DispatchResult(string Status, long? Fence = null);
 internal sealed record OutboxEntry(string Id, byte[] Body);
+internal enum StartOutcome { Started, Unavailable, Expired, Cancelled }
 
 internal interface IDispatchStore
 {
     DispatchResult Claim(DispatchIdentity task, DateTimeOffset now, TimeSpan lease);
     bool Start(long fence, DateTimeOffset now, TimeSpan? lease = null, DateTimeOffset? notAfter = null);
-    bool Renew(long fence, DateTimeOffset now, TimeSpan lease);
+    bool Renew(long fence, DateTimeOffset now, TimeSpan lease, DateTimeOffset? notAfter = null,
+        CancellationToken cancellationToken = default);
     void CancelBeforeStart(long fence, DateTimeOffset now);
-    bool Complete(long fence, DateTimeOffset now, byte[] evidence, DateTimeOffset? notAfter = null);
+    bool Complete(long fence, DateTimeOffset now, byte[] evidence, DateTimeOffset? notAfter = null,
+        CancellationToken cancellationToken = default);
     void RequireRecovery(long fence, DateTimeOffset now, byte[]? evidence = null);
 }
 
@@ -39,9 +42,14 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     });
 
     private readonly SqliteConnection db;
+    private readonly TimeProvider? time;
+    private readonly Func<byte[], string, byte[]> normalize;
 
-    public DispatchStore(OwnerFiles files, bool create, bool readOnly = false)
+    public DispatchStore(OwnerFiles files, bool create, bool readOnly = false, TimeProvider? time = null,
+        Func<byte[], string, byte[]>? normalize = null)
     {
+        this.time = time;
+        this.normalize = normalize ?? ((bytes, outcome) => OutboxEvidence.Normalize(bytes, outcome));
         _ = Provider.Value;
         if (create)
         {
@@ -101,7 +109,8 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     public DispatchResult Claim(DispatchIdentity task, DateTimeOffset now, TimeSpan lease)
     {
         using var transaction = db.BeginTransaction(deferred: false);
-        Expire(transaction, now);
+        var current = FreshNow(now);
+        Expire(transaction, current);
         DispatchResult? previous = null;
         using (var query = Command(transaction, """
             SELECT fence, task_key, state FROM attempts WHERE logical_key = $logical;
@@ -128,38 +137,59 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         using var insert = Command(transaction, """
             INSERT INTO attempts (task_key, logical_key, state, deadline) VALUES ($key, $logical, 'claimed', $deadline)
             RETURNING fence;
-            """, ("$key", task.Key), ("$logical", task.LogicalKey), ("$deadline", now.Add(lease).ToUnixTimeMilliseconds()));
+            """, ("$key", task.Key), ("$logical", task.LogicalKey), ("$deadline", current.Add(lease).ToUnixTimeMilliseconds()));
         var fence = (long)insert.ExecuteScalar()!;
-        Record(transaction, fence, "claimed", now);
+        Record(transaction, fence, "claimed", current);
         transaction.Commit();
         return new("claimed", fence);
     }
 
-    public bool Start(long fence, DateTimeOffset now, TimeSpan? lease = null, DateTimeOffset? notAfter = null)
+    public bool Start(long fence, DateTimeOffset now, TimeSpan? lease = null, DateTimeOffset? notAfter = null) =>
+        Start(fence, now, lease, notAfter, CancellationToken.None) == StartOutcome.Started;
+
+    internal StartOutcome Start(long fence, DateTimeOffset now, TimeSpan? lease, DateTimeOffset? notAfter,
+        CancellationToken cancellationToken)
     {
         using var transaction = db.BeginTransaction(deferred: false);
-        Expire(transaction, now);
-        if (notAfter is { } limit && now >= limit)
+        var current = FreshNow(now);
+        Expire(transaction, current);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            var cancelled = Update(transaction, fence, "claimed", "abandoned", current);
+            transaction.Commit();
+            return cancelled ? StartOutcome.Cancelled : StartOutcome.Unavailable;
+        }
+
+        if (notAfter is { } limit && current >= limit)
         {
             // No call has begun, so an absolute-expiry refusal releases the claim without a start.
-            Update(transaction, fence, "claimed", "abandoned", now);
+            var abandoned = Update(transaction, fence, "claimed", "abandoned", current);
+            transaction.Commit();
+            return abandoned ? StartOutcome.Expired : StartOutcome.Unavailable;
+        }
+
+        var started = Update(transaction, fence, "claimed", "running", current);
+        if (started && lease is { } window)
+            SetDeadline(transaction, fence, current.Add(window), replace: true);
+        transaction.Commit();
+        return started ? StartOutcome.Started : StartOutcome.Unavailable;
+    }
+
+    public bool Renew(long fence, DateTimeOffset now, TimeSpan lease, DateTimeOffset? notAfter = null,
+        CancellationToken cancellationToken = default)
+    {
+        using var transaction = db.BeginTransaction(deferred: false);
+        var current = FreshNow(now);
+        Expire(transaction, current);
+        if (cancellationToken.IsCancellationRequested || (notAfter is { } limit && current >= limit))
+        {
             transaction.Commit();
             return false;
         }
-        var started = Update(transaction, fence, "claimed", "running", now);
-        if (started && lease is { } window)
-            SetDeadline(transaction, fence, now.Add(window), replace: true);
-        transaction.Commit();
-        return started;
-    }
 
-    public bool Renew(long fence, DateTimeOffset now, TimeSpan lease)
-    {
-        using var transaction = db.BeginTransaction(deferred: false);
-        Expire(transaction, now);
-        var renewed = SetDeadline(transaction, fence, now.Add(lease), replace: false);
+        var renewed = SetDeadline(transaction, fence, current.Add(lease), replace: false);
         if (renewed)
-            Record(transaction, fence, "heartbeat", now);
+            Record(transaction, fence, "heartbeat", current);
         transaction.Commit();
         return renewed;
     }
@@ -176,19 +206,22 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     public void CancelBeforeStart(long fence, DateTimeOffset now) =>
         Change(fence, now, "claimed", "abandoned");
 
-    public bool Complete(long fence, DateTimeOffset now, byte[] evidence, DateTimeOffset? notAfter = null)
+    public bool Complete(long fence, DateTimeOffset now, byte[] evidence, DateTimeOffset? notAfter = null,
+        CancellationToken cancellationToken = default)
     {
-        var safe = OutboxEvidence.Normalize(evidence, "qa-ready");
+        var safe = normalize(evidence, "qa-ready");
         using var transaction = db.BeginTransaction(deferred: false);
-        Expire(transaction, now);
-        if (notAfter is { } limit && now >= limit)
+        var current = FreshNow(now);
+        Expire(transaction, current);
+        if (cancellationToken.IsCancellationRequested || (notAfter is { } limit && current >= limit))
         {
-            // A call may have run. Late publication is refused and the attempt needs manual recovery, never a retry.
-            Update(transaction, fence, "running", "recovery-required", now);
+            // A call may have run. Late or cancelled publication is refused and requires manual recovery, never a retry.
+            Update(transaction, fence, "running", "recovery-required", current);
             transaction.Commit();
             return false;
         }
-        var updated = Update(transaction, fence, "running", "qa-ready", now);
+
+        var updated = Update(transaction, fence, "running", "qa-ready", current);
         if (updated)
             AddOutbox(transaction, fence, safe);
         transaction.Commit();
@@ -197,10 +230,11 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
 
     public void RequireRecovery(long fence, DateTimeOffset now, byte[]? evidence = null)
     {
-        var safe = evidence is null ? null : OutboxEvidence.Normalize(evidence, "recovery-required");
+        var safe = evidence is null ? null : normalize(evidence, "recovery-required");
         using var transaction = db.BeginTransaction(deferred: false);
-        Expire(transaction, now);
-        if (Update(transaction, fence, "running", "recovery-required", now) && safe is not null)
+        var current = FreshNow(now);
+        Expire(transaction, current);
+        if (Update(transaction, fence, "running", "recovery-required", current) && safe is not null)
             AddOutbox(transaction, fence, safe);
         transaction.Commit();
     }
@@ -220,7 +254,8 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     public DispatchResult? Observe(DateTimeOffset now)
     {
         using var transaction = db.BeginTransaction(deferred: false);
-        Expire(transaction, now);
+        var current = FreshNow(now);
+        Expire(transaction, current);
         var active = Active(transaction);
         transaction.Commit();
         return active;
@@ -252,10 +287,19 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     private bool Change(long fence, DateTimeOffset now, string from, string to)
     {
         using var transaction = db.BeginTransaction(deferred: false);
-        Expire(transaction, now);
-        var updated = Update(transaction, fence, from, to, now);
+        var current = FreshNow(now);
+        Expire(transaction, current);
+        var updated = Update(transaction, fence, from, to, current);
         transaction.Commit();
         return updated;
+    }
+
+    private DateTimeOffset FreshNow(DateTimeOffset supplied)
+    {
+        if (time is null)
+            return supplied;
+        var current = time.GetUtcNow();
+        return supplied != default && supplied > current ? supplied : current;
     }
 
     private void Expire(SqliteTransaction transaction, DateTimeOffset now)

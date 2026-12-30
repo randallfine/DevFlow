@@ -326,6 +326,35 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
         Assert.Equal(0, evidence.RealInvocations);
     }
 
+    [Fact]
+    public async Task CodexGrantExpiryDuringOutboxNormalizationBlocksPublicationWithoutOutbox()
+    {
+        using var f = new SyntheticFixture();
+        var grantExpiry = Supply(f, timeout: 60).ExpiresAt;
+        var callsFile = Path.Combine(f.Root, "workspace", "calls");
+        var mock = Mock(f, "cat >/dev/null\nprintf 'invoked\\n' >> calls\n" + Success);
+        var clock = new FixtureClock(grantExpiry.AddSeconds(-10));
+        var timing = new DispatchTiming(TimeSpan.FromHours(2), TimeSpan.FromHours(2),
+            TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(45));
+        var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
+            new CodexProcessExecutor(mock, Path.Combine(f.Root, "workspace")), clock, simulation: true, timing,
+            (bytes, outcome) =>
+            {
+                if (outcome == "qa-ready")
+                    clock.Now = grantExpiry;
+                return OutboxEvidence.Normalize(bytes, outcome);
+            });
+
+        Assert.Equal(new DispatchResult("recovery-required", 1), await service.RunOnceAsync());
+        Assert.Single(File.ReadAllLines(callsFile));
+        using var store = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.Equal(new[] { "claimed", "running", "recovery-required" }, store.ReadHistory(1));
+        Assert.Null(store.ReadEvidence(1));
+        Assert.Equal("codex-authorization-mismatch",
+            (await Assert.ThrowsAsync<ProtocolException>(() => service.RunOnceAsync())).Message);
+        Assert.Single(File.ReadAllLines(callsFile));
+    }
+
     private sealed class CallbackClock(Func<DateTimeOffset> now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now();

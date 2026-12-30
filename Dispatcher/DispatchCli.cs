@@ -87,7 +87,7 @@ internal static class DispatchCli
     private static int Observe(OwnerFiles files, TextWriter output)
     {
         using var guard = DispatchService.Acquire(files);
-        using var store = new DispatchStore(files, create: false);
+        using var store = new DispatchStore(files, create: false, time: TimeProvider.System);
         var result = store.Observe(DateTimeOffset.UtcNow) ?? new("idle");
         WriteResult(output, result);
         return result.Status == "idle" ? 0 : 1;
@@ -105,7 +105,7 @@ internal static class DispatchCli
     private static int Recover(OwnerFiles files, long fence, TextWriter output)
     {
         using var guard = DispatchService.Acquire(files);
-        using var store = new DispatchStore(files, create: false);
+        using var store = new DispatchStore(files, create: false, time: TimeProvider.System);
         Contract.Require(store.AbandonUncertain(fence, DateTimeOffset.UtcNow), "recovery-fence-not-current");
         WriteResult(output, new("abandoned-no-retry", fence));
         return 0;
