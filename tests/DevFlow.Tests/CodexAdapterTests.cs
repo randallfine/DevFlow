@@ -208,6 +208,129 @@ public sealed class CodexAdapterTests(ITestOutputHelper output)
         Assert.Throws<ProtocolException>(() => OutboxEvidence.Normalize(ProtocolJson.Write(evidence with { Model = "untrusted" })));
     }
 
+    [Theory]
+    [InlineData(8, false, "abandoned")]
+    [InlineData(9, false, "recovery-required")]
+    [InlineData(10, false, "recovery-required")]
+    [InlineData(11, true, "recovery-required")]
+    [InlineData(12, true, "recovery-required")]
+    [InlineData(13, true, "qa-ready")]
+    public async Task EarlierCodexGrantExpiryGovernsStartLaunchAndPublication(int jumpRead, bool expectedCall, string finalState)
+    {
+        using var f = new SyntheticFixture();
+        // Task approval remains valid for 24h; the earlier 1h Codex grant expiry must govern every boundary.
+        var grantExpiry = Supply(f, timeout: 60).ExpiresAt;
+        var callsFile = Path.Combine(f.Root, "workspace", "calls");
+        var mock = Mock(f, "cat >/dev/null\nprintf 'invoked\\n' >> calls\n" + Success);
+        var reads = 0;
+        var clock = new CallbackClock(() =>
+        {
+            var index = reads++;
+            if (finalState == "qa-ready")
+                return index >= 11 ? grantExpiry.AddTicks(-1) : grantExpiry.AddSeconds(-10);
+            return index >= jumpRead ? grantExpiry : grantExpiry.AddSeconds(-10);
+        });
+        var timing = new DispatchTiming(TimeSpan.FromHours(2), TimeSpan.FromHours(2),
+            TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(45));
+        var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
+            new CodexProcessExecutor(mock, Path.Combine(f.Root, "workspace")), clock, simulation: true, timing);
+
+        if (finalState == "abandoned")
+        {
+            var failure = await Assert.ThrowsAsync<ProtocolException>(() => service.RunOnceAsync());
+            Assert.Equal("approval-not-current", failure.Message);
+        }
+        else
+        {
+            Assert.Equal(new DispatchResult(finalState, 1), await service.RunOnceAsync());
+        }
+
+        Assert.Equal(expectedCall, File.Exists(callsFile));
+        if (expectedCall)
+            Assert.Single(File.ReadAllLines(callsFile));
+
+        using var store = new DispatchStore(f.Files, create: false, readOnly: true);
+        var history = store.ReadHistory(1);
+        Assert.Equal(finalState, history[^1]);
+        if (finalState != "qa-ready")
+        {
+            Assert.DoesNotContain("qa-ready", history);
+            if (store.ReadEvidence(1) is { } entry)
+            {
+                var failed = CodexMockEvidence.Read(entry.Body);
+                Assert.Equal("recovery-required", failed.Outcome);
+                Assert.Equal("timed-out", failed.Reason);
+                Assert.Equal(1, failed.MockInvocations);
+                Assert.Equal(0, failed.RealInvocations);
+            }
+
+            Assert.Equal("codex-authorization-mismatch",
+                (await Assert.ThrowsAsync<ProtocolException>(() => service.RunOnceAsync())).Message);
+        }
+        else
+        {
+            var published = CodexMockEvidence.Read(Assert.IsType<OutboxEntry>(store.ReadEvidence(1)).Body);
+            Assert.Equal("qa-ready", published.Outcome);
+            Assert.Equal(1, published.MockInvocations);
+            Assert.Equal(0, published.RealInvocations);
+            Assert.Equal(new DispatchResult("duplicate", 1), await service.RunOnceAsync());
+        }
+
+        if (expectedCall)
+            Assert.Single(File.ReadAllLines(callsFile));
+        else
+            Assert.False(File.Exists(callsFile));
+    }
+
+    [Fact]
+    public async Task RemainingCodexGrantIntervalCapsLongerApprovedTimeout()
+    {
+        using var f = new SyntheticFixture();
+        var grantExpiry = Supply(f, timeout: 60).ExpiresAt;
+        var mock = Mock(f, """
+            cat >/dev/null
+            printf 'invoked\n' >> calls
+            sleep 20 &
+            echo "$!" > child-pid
+            wait
+            """);
+        long? origin = null;
+        var reads = 0;
+        var start = grantExpiry.AddMilliseconds(-450);
+        var clock = new CallbackClock(() =>
+        {
+            if (reads++ < 9)
+                return start;
+            origin ??= Stopwatch.GetTimestamp();
+            return start + Stopwatch.GetElapsedTime(origin.Value);
+        });
+        var timing = new DispatchTiming(TimeSpan.FromHours(2), TimeSpan.FromHours(2),
+            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(60));
+        var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
+            new CodexProcessExecutor(mock, Path.Combine(f.Root, "workspace")), clock, simulation: true, timing);
+
+        var pidFile = Path.Combine(f.Root, "workspace", "child-pid");
+        var running = service.RunOnceAsync();
+        await Until(() => File.Exists(pidFile) && new FileInfo(pidFile).Length > 0);
+        var pid = int.Parse(File.ReadAllText(pidFile), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.Equal(new DispatchResult("recovery-required", 1), await running.WaitAsync(TimeSpan.FromSeconds(6)));
+        await Until(() => !IsRunning(pid));
+
+        Assert.Single(File.ReadAllLines(Path.Combine(f.Root, "workspace", "calls")));
+        using var store = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.DoesNotContain("qa-ready", store.ReadHistory(1));
+        var evidence = CodexMockEvidence.Read(Assert.IsType<OutboxEntry>(store.ReadEvidence(1)).Body);
+        Assert.Equal("recovery-required", evidence.Outcome);
+        Assert.Equal("timed-out", evidence.Reason);
+        Assert.Equal(1, evidence.MockInvocations);
+        Assert.Equal(0, evidence.RealInvocations);
+    }
+
+    private sealed class CallbackClock(Func<DateTimeOffset> now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now();
+    }
+
     private static CodexClaims Supply(SyntheticFixture f, int timeout = 10)
     {
         f.SetTask(f.Task with { RequiredInputs = [CodexAuthorization.InputAlias], AllowedEffects = CodexAuthorization.Effects });

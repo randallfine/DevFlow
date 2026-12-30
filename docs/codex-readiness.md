@@ -52,7 +52,7 @@ stateDiagram-v2
  QaReady --> QaReady: duplicate replay blocked
 ```
 
-The lease clock governs ownership, while the relative timer bounds execution even when the lease renews. A late result cannot become QA-ready after cancellation. Recovery preserves the attempt and never retries that revision. Current recovery handles fake and mock effects only. A live launcher would also need independently enforced termination verification and signed recovery for uncertain real effects. The dispatcher does not claim exactly-once external effects.
+The lease clock governs ownership, while the remaining approved interval and absolute grant expiry bound Start, launch, execution and publication even when the lease renews. A late result cannot become QA-ready at or after expiry or cancellation. Recovery preserves the attempt and never retries that revision. Current recovery handles fake and mock effects only. A live launcher would also need independently enforced termination verification and signed recovery for uncertain real effects. The dispatcher does not claim exactly-once external effects.
 
 ## Reproduce
 

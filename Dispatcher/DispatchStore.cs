@@ -23,10 +23,10 @@ internal sealed record OutboxEntry(string Id, byte[] Body);
 internal interface IDispatchStore
 {
     DispatchResult Claim(DispatchIdentity task, DateTimeOffset now, TimeSpan lease);
-    bool Start(long fence, DateTimeOffset now, TimeSpan? lease = null);
+    bool Start(long fence, DateTimeOffset now, TimeSpan? lease = null, DateTimeOffset? notAfter = null);
     bool Renew(long fence, DateTimeOffset now, TimeSpan lease);
     void CancelBeforeStart(long fence, DateTimeOffset now);
-    bool Complete(long fence, DateTimeOffset now, byte[] evidence);
+    bool Complete(long fence, DateTimeOffset now, byte[] evidence, DateTimeOffset? notAfter = null);
     void RequireRecovery(long fence, DateTimeOffset now, byte[]? evidence = null);
 }
 
@@ -135,10 +135,17 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         return new("claimed", fence);
     }
 
-    public bool Start(long fence, DateTimeOffset now, TimeSpan? lease = null)
+    public bool Start(long fence, DateTimeOffset now, TimeSpan? lease = null, DateTimeOffset? notAfter = null)
     {
         using var transaction = db.BeginTransaction(deferred: false);
         Expire(transaction, now);
+        if (notAfter is { } limit && now >= limit)
+        {
+            // No call has begun, so an absolute-expiry refusal releases the claim without a start.
+            Update(transaction, fence, "claimed", "abandoned", now);
+            transaction.Commit();
+            return false;
+        }
         var started = Update(transaction, fence, "claimed", "running", now);
         if (started && lease is { } window)
             SetDeadline(transaction, fence, now.Add(window), replace: true);
@@ -169,11 +176,18 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     public void CancelBeforeStart(long fence, DateTimeOffset now) =>
         Change(fence, now, "claimed", "abandoned");
 
-    public bool Complete(long fence, DateTimeOffset now, byte[] evidence)
+    public bool Complete(long fence, DateTimeOffset now, byte[] evidence, DateTimeOffset? notAfter = null)
     {
         var safe = OutboxEvidence.Normalize(evidence, "qa-ready");
         using var transaction = db.BeginTransaction(deferred: false);
         Expire(transaction, now);
+        if (notAfter is { } limit && now >= limit)
+        {
+            // A call may have run. Late publication is refused and the attempt needs manual recovery, never a retry.
+            Update(transaction, fence, "running", "recovery-required", now);
+            transaction.Commit();
+            return false;
+        }
         var updated = Update(transaction, fence, "running", "qa-ready", now);
         if (updated)
             AddOutbox(transaction, fence, safe);

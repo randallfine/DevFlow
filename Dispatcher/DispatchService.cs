@@ -54,7 +54,7 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
             return claim;
 
         DispatchPreflight current;
-        TimeSpan timeout;
+        DateTimeOffset expiry;
         try
         {
             current = Preflight();
@@ -62,11 +62,10 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
                 before.Task.Approval.ApprovalId == current.Task.Approval.ApprovalId &&
                 before.ReceiptDigest == current.ReceiptDigest && before.Review == current.Review, "dispatch-preflight-changed");
             RequireNotCancelled(cancellationToken);
-            var expiry = current.Review?.ExpiresAt ?? current.Task.Approval.ExpiresAt;
-            var grant = expiry - time.GetUtcNow();
-            Contract.Require(grant > TimeSpan.Zero, "approval-not-current");
-            var approvedTimeout = current.Review?.Timeout ?? limits.DefaultTimeout;
-            timeout = grant < approvedTimeout ? grant : approvedTimeout;
+            // The earliest applicable absolute expiry governs Start, launch, execution and publication.
+            expiry = current.Review is { } review && review.ExpiresAt < current.Task.Approval.ExpiresAt ?
+                review.ExpiresAt : current.Task.Approval.ExpiresAt;
+            Contract.Require(expiry > time.GetUtcNow(), "approval-not-current");
         }
         catch
         {
@@ -74,16 +73,37 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
             throw;
         }
 
-        if (!store.Start(fence, time.GetUtcNow(), limits.ActiveLease))
+        var startAt = time.GetUtcNow();
+        if (!store.Start(fence, startAt, limits.ActiveLease, expiry))
+        {
+            Contract.Require(startAt < expiry || store.Observe(startAt)?.Fence == fence, "approval-not-current");
             return new("recovery-required", fence);
-        return await Execute(store, fence, current.Review, timeout, cancellationToken);
+        }
+        return await Execute(store, fence, current.Review, current.Review?.Timeout ?? limits.DefaultTimeout, expiry,
+            cancellationToken);
     }
 
     private async Task<DispatchResult> Execute(IDispatchStore store, long fence, ApprovedReview? review,
-        TimeSpan timeout, CancellationToken cancellationToken)
+        TimeSpan approvedTimeout, DateTimeOffset expiry, CancellationToken cancellationToken)
     {
-        using var deadline = new CancellationTokenSource(timeout, time);
+        // Re-evaluate after Start and immediately before invocation. Nothing has been invoked on this path.
+        var launch = time.GetUtcNow();
+        if (launch >= expiry || cancellationToken.IsCancellationRequested)
+        {
+            store.RequireRecovery(fence, launch);
+            return new("recovery-required", fence);
+        }
+
+        var remaining = expiry - launch;
+        using var deadline = new CancellationTokenSource(remaining < approvedTimeout ? remaining : approvedTimeout, time);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, cancellationToken);
+        var invokeAt = time.GetUtcNow();
+        if (stop.IsCancellationRequested || invokeAt >= expiry)
+        {
+            store.RequireRecovery(fence, invokeAt);
+            return new("recovery-required", fence);
+        }
+
         Task<ExecutionResult>? running = null;
         try
         {
@@ -93,7 +113,8 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
                 var tick = Task.Delay(limits.Heartbeat, time, stop.Token);
                 if (await Task.WhenAny(running, tick) == running || stop.IsCancellationRequested)
                     break;
-                if (!store.Renew(fence, time.GetUtcNow(), limits.ActiveLease))
+                var heartbeatAt = time.GetUtcNow();
+                if (!store.Renew(fence, heartbeatAt, limits.ActiveLease) || heartbeatAt >= expiry)
                 {
                     stop.Cancel();
                     break;
@@ -101,16 +122,20 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
             }
 
             var result = stop.IsCancellationRequested ? await AwaitStopped(running) : await running;
-            if (stop.IsCancellationRequested || result?.Outcome != "qa-ready")
+            var completedAt = time.GetUtcNow();
+            var expired = completedAt >= expiry;
+            if (stop.IsCancellationRequested || expired || result?.Outcome != "qa-ready")
             {
                 var mock = result?.Mock;
-                if (mock is { MockInvocations: 1 } && mock.Reason != "termination-unverified" && stop.IsCancellationRequested)
-                    mock = CodexMockEvidence.Failed(deadline.IsCancellationRequested ? "timed-out" : "cancelled", 1);
-                store.RequireRecovery(fence, time.GetUtcNow(), mock is null ? null : ProtocolJson.Write(mock));
+                if (mock is { MockInvocations: 1 } && mock.Reason != "termination-unverified" &&
+                    (stop.IsCancellationRequested || expired))
+                    mock = CodexMockEvidence.Failed(deadline.IsCancellationRequested || expired ? "timed-out" : "cancelled", 1);
+                store.RequireRecovery(fence, completedAt, mock is null ? null : ProtocolJson.Write(mock));
                 return new("recovery-required", fence);
             }
 
-            return new(store.Complete(fence, time.GetUtcNow(), OutboxEvidence.FromResult(result)) ?
+            var evidence = OutboxEvidence.FromResult(result);
+            return new(store.Complete(fence, time.GetUtcNow(), evidence, expiry) ?
                 "qa-ready" : "recovery-required", fence);
         }
         catch
