@@ -153,6 +153,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     public DispatchStore(OwnerFiles files, bool create, bool readOnly = false, TimeProvider? time = null,
         Func<byte[], string, byte[]>? normalize = null, DispatchStoreHooks? hooks = null, DispatchGuard? guard = null)
     {
+        Contract.Require(!(create && readOnly), "dispatch-store-readonly-create");
         this.files = files;
         this.readOnly = readOnly;
         ledgerPath = DispatchGuard.CanonicalPath(files);

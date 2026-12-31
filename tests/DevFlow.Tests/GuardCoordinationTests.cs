@@ -193,6 +193,122 @@ public sealed class GuardCoordinationTests
     }
 
     [Fact]
+    public void ReadOnlyCreateFlagsFailClosedBeforeAnyFilesystemMutation()
+    {
+        using var f = new SyntheticFixture();
+        var beforeMissing = Directory.GetFileSystemEntries(f.Root).Order(StringComparer.Ordinal).ToArray();
+
+        // Missing ledger, unheld guard: must reject before creating db, lock, directories, or sidecars.
+        var exMissing = Assert.Throws<ProtocolException>(() =>
+            new DispatchStore(f.Files, create: true, readOnly: true, time: new FixtureClock(BaseTime)));
+        Assert.Equal("dispatch-store-readonly-create", exMissing.Message);
+        Assert.Equal(beforeMissing, Directory.GetFileSystemEntries(f.Root).Order(StringComparer.Ordinal).ToArray());
+
+        // Missing ledger, held guard: must still fail with dispatch-store-readonly-create before guard check.
+        using (var activeGuard = DispatchService.Acquire(f.Files))
+        {
+            var beforeHeld = Directory.GetFileSystemEntries(f.Root).Order(StringComparer.Ordinal).ToArray();
+            var exHeld = Assert.Throws<ProtocolException>(() =>
+                new DispatchStore(f.Files, create: true, readOnly: true, time: new FixtureClock(BaseTime)));
+            Assert.Equal("dispatch-store-readonly-create", exHeld.Message);
+            Assert.Equal(beforeHeld, Directory.GetFileSystemEntries(f.Root).Order(StringComparer.Ordinal).ToArray());
+
+            // Also reject when caller passes a valid or invalid guard.
+            var exWithGuard = Assert.Throws<ProtocolException>(() =>
+                new DispatchStore(f.Files, create: true, readOnly: true, time: new FixtureClock(BaseTime), guard: activeGuard));
+            Assert.Equal("dispatch-store-readonly-create", exWithGuard.Message);
+            Assert.Equal(beforeHeld, Directory.GetFileSystemEntries(f.Root).Order(StringComparer.Ordinal).ToArray());
+        }
+
+        // Existing ledger: must reject without touching the ledger or creating sidecars.
+        using (var setup = new DispatchStore(f.Files, create: true, time: new FixtureClock(BaseTime)))
+            Assert.Equal(new DispatchResult("claimed", 1), setup.Claim(new("a", "a"), BaseTime, TimeSpan.FromMinutes(1), Expiry));
+
+        var dbPath = f.Files.StatePath("dispatcher.db");
+        var beforeExistingEntries = Directory.GetFileSystemEntries(f.Root).Order(StringComparer.Ordinal).ToArray();
+        var beforeBytes = File.ReadAllBytes(dbPath);
+        var beforeWriteTime = File.GetLastWriteTimeUtc(dbPath);
+
+        var exExisting = Assert.Throws<ProtocolException>(() =>
+            new DispatchStore(f.Files, create: true, readOnly: true, time: new FixtureClock(BaseTime)));
+        Assert.Equal("dispatch-store-readonly-create", exExisting.Message);
+        Assert.Equal(beforeExistingEntries, Directory.GetFileSystemEntries(f.Root).Order(StringComparer.Ordinal).ToArray());
+        Assert.Equal(beforeBytes, File.ReadAllBytes(dbPath));
+        Assert.Equal(beforeWriteTime, File.GetLastWriteTimeUtc(dbPath));
+    }
+
+    [Fact]
+    public void ReadOnlyOpenOnMissingLedgerCreatesNoFilesDirectoriesOrSidecars()
+    {
+        using var f = new SyntheticFixture();
+        var beforeEntries = Directory.GetFileSystemEntries(f.Root).Order(StringComparer.Ordinal).ToArray();
+
+        // Missing ledger, unheld guard.
+        var ex = Assert.Throws<SqliteException>(() =>
+            new DispatchStore(f.Files, create: false, readOnly: true, time: new FixtureClock(BaseTime)));
+        Assert.Equal(14, ex.SqliteErrorCode);
+        Assert.Equal(beforeEntries, Directory.GetFileSystemEntries(f.Root).Order(StringComparer.Ordinal).ToArray());
+        Assert.False(File.Exists(f.Files.StatePath("dispatcher.db")));
+        Assert.False(File.Exists(f.Files.StatePath("dispatch.lock")));
+        Assert.False(File.Exists(f.Files.StatePath("dispatcher.db-journal")));
+        Assert.False(File.Exists(f.Files.StatePath("dispatcher.db-wal")));
+        Assert.False(File.Exists(f.Files.StatePath("dispatcher.db-shm")));
+
+        // Missing ledger, held guard.
+        using var activeGuard = DispatchService.Acquire(f.Files);
+        var beforeHeldEntries = Directory.GetFileSystemEntries(f.Root).Order(StringComparer.Ordinal).ToArray();
+        var exHeld = Assert.Throws<SqliteException>(() =>
+            new DispatchStore(f.Files, create: false, readOnly: true, time: new FixtureClock(BaseTime)));
+        Assert.Equal(14, exHeld.SqliteErrorCode);
+        Assert.Equal(beforeHeldEntries, Directory.GetFileSystemEntries(f.Root).Order(StringComparer.Ordinal).ToArray());
+        Assert.False(File.Exists(f.Files.StatePath("dispatcher.db")));
+    }
+
+    [Fact]
+    public void ReadOnlyCliCommandsFailClosedWithoutCreatingFilesAndReadUnderHeldGuard()
+    {
+        using var missing = new SyntheticFixture();
+        var beforeMissing = Directory.GetFileSystemEntries(missing.Root).Order(StringComparer.Ordinal).ToArray();
+
+        var statusOutput = new StringWriter();
+        Assert.Equal(1, DispatchCli.Run(["status", missing.Root, "1"], statusOutput));
+        Assert.Equal("blocked: local-dispatch-state-or-input-unavailable", statusOutput.ToString().Trim());
+        Assert.Equal(beforeMissing, Directory.GetFileSystemEntries(missing.Root).Order(StringComparer.Ordinal).ToArray());
+
+        var evidenceOutput = new StringWriter();
+        Assert.Equal(1, DispatchCli.Run(["evidence", missing.Root, "1"], evidenceOutput));
+        Assert.Equal("blocked: local-dispatch-state-or-input-unavailable", evidenceOutput.ToString().Trim());
+        Assert.Equal(beforeMissing, Directory.GetFileSystemEntries(missing.Root).Order(StringComparer.Ordinal).ToArray());
+
+        // Existing ledger with completed attempt and held guard: read-only CLI commands succeed without mutation.
+        using var existing = new SyntheticFixture();
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+        using (var store = new DispatchStore(existing.Files, create: true, time: new FixtureClock(BaseTime)))
+        {
+            Assert.Equal(new DispatchResult("claimed", 1), store.Claim(new("a", "a"), BaseTime, TimeSpan.FromMinutes(1), Expiry));
+            Assert.True(store.Start(1, BaseTime, TimeSpan.FromMinutes(1), Expiry));
+            Assert.True(store.Complete(1, BaseTime, evidence, Expiry));
+        }
+
+        using var activeGuard = DispatchService.Acquire(existing.Files);
+        var beforeEntries = Directory.GetFileSystemEntries(existing.Root).Order(StringComparer.Ordinal).ToArray();
+
+        var existingStatus = new StringWriter();
+        Assert.Equal(0, DispatchCli.Run(["status", existing.Root, "1"], existingStatus));
+        Assert.Equal("claimed -> running -> qa-ready", existingStatus.ToString().Trim());
+
+        var existingEvidence = new StringWriter();
+        Assert.Equal(0, DispatchCli.Run(["evidence", existing.Root, "1"], existingEvidence));
+        Assert.Contains("qa-ready", existingEvidence.ToString());
+
+        var mutatingObserve = new StringWriter();
+        Assert.Equal(1, DispatchCli.Run(["status", existing.Root], mutatingObserve));
+        Assert.Equal("blocked: dispatcher-busy", mutatingObserve.ToString().Trim());
+
+        Assert.Equal(beforeEntries, Directory.GetFileSystemEntries(existing.Root).Order(StringComparer.Ordinal).ToArray());
+    }
+
+    [Fact]
     public void ReconcileUncertainCompletionWithoutGuardFailsClosedWhenAnotherDispatcherHoldsLock()
     {
         using var f = new SyntheticFixture();
