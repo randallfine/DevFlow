@@ -61,7 +61,7 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
         var before = Preflight();
         RequireNotCancelled(cancellationToken);
         var beforeExpiry = EffectiveExpiry(before);
-        using var store = new DispatchStore(files, create: true, time: time, normalize: normalizeEvidence, hooks: storeHooks);
+        using var store = new DispatchStore(files, create: true, time: time, normalize: normalizeEvidence, hooks: storeHooks, guard: guard);
         var claim = store.Claim(DispatchIdentity.From(before.Task), before.ObservedAt, limits.ClaimLease, beforeExpiry);
         if (claim.Status != "claimed" || claim.Fence is not { } fence)
             return claim;
@@ -293,15 +293,5 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
     private static void RequireNotCancelled(CancellationToken token) =>
         Contract.Require(!token.IsCancellationRequested, "cancelled-before-launch");
 
-    public static FileStream Acquire(OwnerFiles files)
-    {
-        try
-        {
-            return files.OpenStateFile("dispatch.lock", FileShare.None);
-        }
-        catch (IOException)
-        {
-            throw new ProtocolException("dispatcher-busy");
-        }
-    }
+    public static DispatchGuard Acquire(OwnerFiles files) => DispatchGuard.Acquire(files);
 }

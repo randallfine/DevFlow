@@ -71,7 +71,7 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
         var grantExpiry = SyntheticFixture.Now.AddMinutes(30);
         f.Sign(f.Claims with { ExpiresAt = grantExpiry });
 
-        using var worker = StartHighWaterWorker(f.Root, operation);
+        using var worker = StartHighWaterWorker(f.Root, operation, holdGuard: true);
         try
         {
             await WaitForFile(worker, f.Root, $"hw-{operation}-pending");
@@ -99,10 +99,36 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
             Assert.StartsWith(operation + ":1:", row.GetString(2));
         }
 
-        // Reopen at either regressed t+2 or forward t+10: pending attempt must permanently require recovery (no retry).
+        // Reopen at either regressed t+2 or forward t+10: pending attempt must immediately recover to recovery-required (even with valid lease) and never retry.
         var reopenAt = reopenClock == "regressed"
             ? SyntheticFixture.Now.AddSeconds(2)
             : SyntheticFixture.Now.AddSeconds(10);
+        // Wait briefly for OS teardown of the killed subprocess tree to release advisory lock/WAL handles.
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            try
+            {
+                using var probe = DispatchService.Acquire(f.Files);
+                break;
+            }
+            catch (ProtocolException ex) when (ex.Message == "dispatcher-busy")
+            {
+                await Task.Delay(25);
+            }
+        }
+        // Verify immediate orphaned pending recovery with valid remaining lease (+50s/+58s left on 1-minute lease).
+        using (var guard = DispatchService.Acquire(f.Files))
+        using (var reopened = new DispatchStore(f.Files, create: false, time: new FixtureClock(reopenAt), guard: guard))
+        {
+            Assert.Equal(new DispatchResult("recovery-required", 1), reopened.Observe(reopenAt));
+            Assert.Equal("recovery-required", reopened.ReadHistory(1)[^1]);
+        }
+        using (var statusOut = new StringWriter())
+        {
+            Assert.Equal(1, DispatchCli.Run(["status", f.Root], statusOut));
+            Assert.Contains("recovery-required; fence=1", statusOut.ToString());
+        }
         var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
         using (var reopened = new DispatchStore(f.Files, create: false, time: new FixtureClock(reopenAt)))
         {
@@ -125,10 +151,41 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
             executor, new FixtureClock(reopenAt), simulation: true);
         Assert.Equal(new DispatchResult("duplicate", 1), replay.RunOnce());
         Assert.Equal(0, executor.Calls);
-        output.WriteLine($"killed after {operation} Tx1; reopen={reopenClock} -> high_water_pending=1 forced recovery-required; outbox absent; replay=duplicate");
+        output.WriteLine($"killed after {operation} Tx1; reopen={reopenClock} -> high_water_pending=1 immediately recovered to recovery-required; outbox absent; replay=duplicate");
     }
 
-    // Exercised only by ProcessKillBeforeHighWaterFinalizePermanentlyRequiresRecovery above.
+    [Fact]
+    public async Task CrossProcessInFlightFinalizationIsNotPreemptedAndCompletesCleanly()
+    {
+        using var f = new SyntheticFixture();
+        DispatchFixture.Supply(f);
+        var grantExpiry = SyntheticFixture.Now.AddMinutes(30);
+        f.Sign(f.Claims with { ExpiresAt = grantExpiry });
+
+        using var worker = StartHighWaterWorker(f.Root, "start", holdGuard: true, releaseFile: "hw-start-release");
+        try
+        {
+            await WaitForFile(worker, f.Root, "hw-start-pending");
+            // While worker holds DispatchGuard and is paused between Tx 1 and Tx 2, fresh CLI status must NOT preempt it.
+            using var statusOut = new StringWriter();
+            Assert.Equal(1, DispatchCli.Run(["status", f.Root], statusOut));
+            Assert.Contains("dispatcher-busy", statusOut.ToString());
+
+            // Un-guarded observer also cannot preempt while worker holds dispatch.lock.
+            using (var observer = new DispatchStore(f.Files, create: false, time: new FixtureClock(SyntheticFixture.Now.AddSeconds(9))))
+                Assert.Equal(new DispatchResult("dispatcher-busy", 1), observer.Observe(SyntheticFixture.Now.AddSeconds(9)));
+
+            File.WriteAllText(Path.Combine(f.Root, "hw-start-release"), "go");
+            Assert.True(worker.WaitForExit(10000));
+            Assert.Equal(0, worker.ExitCode);
+        }
+        finally { Stop(worker); }
+
+        using var ro = new DispatchStore(f.Files, create: false, readOnly: true);
+        Assert.NotNull(ro.ReadEvidence(1));
+    }
+
+    // Exercised only by ProcessKillBeforeHighWaterFinalizePermanentlyRequiresRecovery and CrossProcessInFlightFinalizationIsNotPreemptedAndCompletesCleanly.
     [Fact]
     public void SyntheticHighWaterCrashWorker()
     {
@@ -137,6 +194,8 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
             return;
 
         var operation = Environment.GetEnvironmentVariable("DEVFLOW_TEST_HW_OP")!;
+        var holdGuard = Environment.GetEnvironmentVariable("DEVFLOW_TEST_HW_HOLD_GUARD") == "1";
+        var releaseFile = Environment.GetEnvironmentVariable("DEVFLOW_TEST_HW_RELEASE");
         var files = new OwnerFiles(root);
         var baseTime = SyntheticFixture.Now;
         var expiry = baseTime.AddMinutes(30);
@@ -152,18 +211,32 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
                 if (op == operation)
                 {
                     File.WriteAllText(Path.Combine(root, $"hw-{operation}-pending"), "ready");
-                    Thread.Sleep(TimeSpan.FromSeconds(30));
+                    if (releaseFile is null)
+                    {
+                        Thread.Sleep(TimeSpan.FromSeconds(30));
+                        return;
+                    }
+                    var path = Path.Combine(root, releaseFile);
+                    var sw = Stopwatch.StartNew();
+                    while (!File.Exists(path) && sw.Elapsed < TimeSpan.FromSeconds(15))
+                        Thread.Sleep(25);
                 }
             });
 
-        using var store = new DispatchStore(files, create: true, time: clock, hooks: hooks);
+        using var guard = holdGuard ? DispatchService.Acquire(files) : null;
+        using var store = new DispatchStore(files, create: true, time: clock, hooks: hooks, guard: guard);
         var settings = DispatchSettings.Read(files);
         var verified = ApprovalGate.Verify(files.Read("envelope.json"), files, baseTime, settings.OwnerKeySha256);
         var identity = DispatchIdentity.From(verified);
         Assert.Equal(new DispatchResult("claimed", 1), store.Claim(identity, baseTime, TimeSpan.FromMinutes(1), expiry));
         if (operation == "start")
         {
-            _ = store.Start(1, baseTime, TimeSpan.FromMinutes(1), expiry, CancellationToken.None);
+            var outcome = store.Start(1, baseTime, TimeSpan.FromMinutes(1), expiry, CancellationToken.None);
+            if (releaseFile is not null)
+            {
+                Assert.Equal(StartOutcome.Started, outcome);
+                Assert.True(store.Complete(1, clock.Now, DispatchEvidence.FromResult(new FakeExecutor().Execute()), expiry));
+            }
         }
         else
         {
@@ -173,7 +246,7 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
         }
     }
 
-    private static Process StartHighWaterWorker(string root, string operation)
+    private static Process StartHighWaterWorker(string root, string operation, bool holdGuard = false, string? releaseFile = null)
     {
         var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
         {
@@ -185,6 +258,10 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
             start.ArgumentList.Add(arg);
         start.Environment["DEVFLOW_TEST_HW_ROOT"] = root;
         start.Environment["DEVFLOW_TEST_HW_OP"] = operation;
+        if (holdGuard)
+            start.Environment["DEVFLOW_TEST_HW_HOLD_GUARD"] = "1";
+        if (releaseFile is not null)
+            start.Environment["DEVFLOW_TEST_HW_RELEASE"] = releaseFile;
         return Process.Start(start)!;
     }
 

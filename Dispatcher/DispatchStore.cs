@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -28,6 +29,73 @@ internal enum CommitReconciliationStatus { CommittedVerified, RolledBackRecovere
 internal sealed record CommitReconciliationResult(CommitReconciliationStatus Status, OutboxEntry? Evidence = null);
 internal enum PostHookCommitSimulation { LostAckAfterCommit, FailedRolledBackAfterHook }
 
+internal sealed class DispatchGuard : IDisposable
+{
+    private readonly FileStream lockStream;
+    private int disposed;
+
+    internal DispatchGuard(FileStream lockStream, string canonicalLedgerPath)
+    {
+        this.lockStream = lockStream;
+        CanonicalLedgerPath = canonicalLedgerPath;
+    }
+
+    internal string CanonicalLedgerPath { get; }
+
+    internal bool IsActive
+    {
+        get
+        {
+            if (Volatile.Read(ref disposed) != 0)
+                return false;
+            try
+            {
+                return !lockStream.SafeFileHandle.IsClosed && !lockStream.SafeFileHandle.IsInvalid;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+    }
+
+    public static DispatchGuard Acquire(OwnerFiles files)
+    {
+        try
+        {
+            return new(files.OpenStateFile("dispatch.lock", FileShare.None), CanonicalPath(files));
+        }
+        catch (IOException)
+        {
+            throw new ProtocolException("dispatcher-busy");
+        }
+    }
+
+    internal static DispatchGuard? TryAcquire(OwnerFiles files)
+    {
+        try
+        {
+            return new(files.OpenStateFile("dispatch.lock", FileShare.None), CanonicalPath(files));
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
+    internal static string CanonicalPath(OwnerFiles files) =>
+        Path.GetFullPath(files.StatePath("dispatcher.db"));
+
+    internal bool VerifyFor(string canonicalLedgerPath) =>
+        IsActive && string.Equals(CanonicalLedgerPath, canonicalLedgerPath, StringComparison.Ordinal);
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) == 0)
+            lockStream.Dispose();
+    }
+}
+
 internal sealed record DispatchStoreHooks(
     Action<string, int>? OnBusy = null,
     Action<string, sqlite3>? OnStatementBusyWithHandle = null,
@@ -41,7 +109,8 @@ internal sealed record DispatchStoreHooks(
     Action? OverrideClose = null,
     bool SharedCache = false,
     TimeSpan? BusyTimeout = null,
-    int? MaxBusyRetries = null);
+    int? MaxBusyRetries = null,
+    Action<string>? AfterUncertainFinalizeBeforeRecovery = null);
 
 internal interface IDispatchStore
 {
@@ -65,7 +134,11 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     });
 
     private static readonly long UnixEpochTicks = DateTimeOffset.UnixEpoch.UtcTicks;
+    private static readonly ConcurrentDictionary<InFlightKey, byte> InFlightFinalizations = new();
 
+    private readonly OwnerFiles files;
+    private readonly string ledgerPath;
+    private readonly DispatchGuard? guard;
     private readonly SqliteConnection db;
     private readonly TimeProvider? time;
     private readonly Func<byte[], string, byte[]> normalize;
@@ -76,8 +149,13 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     private bool poisoned;
 
     public DispatchStore(OwnerFiles files, bool create, bool readOnly = false, TimeProvider? time = null,
-        Func<byte[], string, byte[]>? normalize = null, DispatchStoreHooks? hooks = null)
+        Func<byte[], string, byte[]>? normalize = null, DispatchStoreHooks? hooks = null, DispatchGuard? guard = null)
     {
+        this.files = files;
+        ledgerPath = DispatchGuard.CanonicalPath(files);
+        this.guard = guard;
+        if (guard is not null)
+            Contract.Require(guard.VerifyFor(ledgerPath), "dispatch-guard-invalid");
         this.time = time;
         this.normalize = normalize ?? ((bytes, outcome) => OutboxEvidence.Normalize(bytes, outcome));
         this.hooks = hooks;
@@ -249,6 +327,26 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
 
     private void EnsureUsable() => Contract.Require(!poisoned, "dispatch-store-poisoned");
 
+    private void VerifyGuard()
+    {
+        if (guard is not null)
+            Contract.Require(guard.VerifyFor(ledgerPath), "dispatch-guard-invalid");
+    }
+
+    private DispatchGuard? AcquireGuardForObservation(out bool hasVerifiedGuard)
+    {
+        if (guard is not null)
+        {
+            Contract.Require(guard.VerifyFor(ledgerPath), "dispatch-guard-invalid");
+            hasVerifiedGuard = true;
+            return null;
+        }
+
+        var tempGuard = DispatchGuard.TryAcquire(files);
+        hasVerifiedGuard = tempGuard is not null && tempGuard.VerifyFor(ledgerPath);
+        return tempGuard;
+    }
+
     private void EnsureAutocommitReadable()
     {
         EnsureUsable();
@@ -319,7 +417,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     private SchemaState ReadSchemaState(ImmediateTransaction? tx)
     {
         if (!TableExists(tx, "attempts"))
-            return new(false, false, false, false, false, false, false, false, false, false, false);
+            return new(false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
 
         var columns = QueryRows(tx, "PRAGMA table_info(attempts);", static stmt => ColumnStrictString(stmt, 1))
             .ToHashSet(StringComparer.Ordinal);
@@ -330,11 +428,17 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
             columns.Contains("last_observed_utc_ticks"),
             columns.Contains("high_water_pending"),
             columns.Contains("high_water_token"),
+            columns.Contains("finalized_token"),
             columns.Contains("finalized_bound_utc_ticks"),
             columns.Contains("evidence_sha256"),
+            columns.Contains("attempt_format"),
             TableExists(tx, "recovery_diagnostics"),
             TableExists(tx, "evidence_quarantine"),
-            TriggerExists(tx, "attempts_grant_immutable"));
+            TableExists(tx, "ledger_meta"),
+            TriggerExists(tx, "attempts_grant_immutable"),
+            TriggerExists(tx, "attempts_format_immutable"),
+            TriggerExists(tx, "ledger_meta_no_update"),
+            TriggerExists(tx, "ledger_meta_no_delete"));
     }
 
     private bool TableExists(ImmediateTransaction? tx, string name) =>
@@ -357,8 +461,10 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
               last_observed_utc_ticks INTEGER,
               high_water_pending INTEGER,
               high_water_token TEXT,
+              finalized_token TEXT,
               finalized_bound_utc_ticks INTEGER,
-              evidence_sha256 TEXT
+              evidence_sha256 TEXT,
+              attempt_format INTEGER
             );
             """);
         ExecuteNonQuery(tx, """
@@ -397,6 +503,23 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
             );
             """);
         ExecuteNonQuery(tx, """
+            CREATE TABLE IF NOT EXISTS ledger_meta (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL
+            );
+            """);
+        ExecuteNonQuery(tx, """
+            INSERT OR IGNORE INTO ledger_meta (key, value) VALUES
+              ('created_format_version', '4'),
+              ('legacy_max_fence', '0'),
+              ('legacy_source_format', 'none');
+            """);
+        InstallImmutabilityTriggers(tx);
+    }
+
+    private void InstallImmutabilityTriggers(ImmediateTransaction tx)
+    {
+        ExecuteNonQuery(tx, """
             CREATE TRIGGER IF NOT EXISTS attempts_grant_immutable
             BEFORE UPDATE OF grant_expires_utc_ticks ON attempts
             WHEN OLD.grant_expires_utc_ticks IS NOT NEW.grant_expires_utc_ticks
@@ -404,11 +527,44 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
               SELECT RAISE(ABORT, 'grant-expiry-immutable');
             END;
             """);
+        ExecuteNonQuery(tx, """
+            CREATE TRIGGER IF NOT EXISTS attempts_format_immutable
+            BEFORE UPDATE OF attempt_format ON attempts
+            WHEN OLD.attempt_format IS NOT NEW.attempt_format
+            BEGIN
+              SELECT RAISE(ABORT, 'attempt-format-immutable');
+            END;
+            """);
+        if (TableExists(tx, "ledger_meta"))
+        {
+            ExecuteNonQuery(tx, """
+                CREATE TRIGGER IF NOT EXISTS ledger_meta_no_update
+                BEFORE UPDATE ON ledger_meta
+                BEGIN
+                  SELECT RAISE(ABORT, 'ledger-meta-immutable');
+                END;
+                """);
+            ExecuteNonQuery(tx, """
+                CREATE TRIGGER IF NOT EXISTS ledger_meta_no_delete
+                BEFORE DELETE ON ledger_meta
+                BEGIN
+                  SELECT RAISE(ABORT, 'ledger-meta-immutable');
+                END;
+                """);
+        }
     }
 
     private void MigrateMissing(ImmediateTransaction tx, SchemaState state)
     {
-        // Additive migration only: leave existing legacy rows NULL and never invent grant or reconciliation authority.
+        var sourceFormat = !state.HasGrantExpiresColumn
+            ? "phase-2a"
+            : !state.HasEvidenceSha256Column
+                ? "early-phase-2b"
+                : !state.HasAttemptFormatColumn
+                    ? "option-3.1"
+                    : "none";
+
+        // Additive migration only: never invent grant, finalization, or reconciliation authority.
         if (!state.HasGrantExpiresColumn)
             ExecuteNonQuery(tx, "ALTER TABLE attempts ADD COLUMN grant_expires_utc_ticks INTEGER;");
         if (!state.HasDeadlineTicksColumn)
@@ -419,10 +575,14 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
             ExecuteNonQuery(tx, "ALTER TABLE attempts ADD COLUMN high_water_pending INTEGER;");
         if (!state.HasHighWaterTokenColumn)
             ExecuteNonQuery(tx, "ALTER TABLE attempts ADD COLUMN high_water_token TEXT;");
+        if (!state.HasFinalizedTokenColumn)
+            ExecuteNonQuery(tx, "ALTER TABLE attempts ADD COLUMN finalized_token TEXT;");
         if (!state.HasFinalizedBoundColumn)
             ExecuteNonQuery(tx, "ALTER TABLE attempts ADD COLUMN finalized_bound_utc_ticks INTEGER;");
         if (!state.HasEvidenceSha256Column)
             ExecuteNonQuery(tx, "ALTER TABLE attempts ADD COLUMN evidence_sha256 TEXT;");
+        if (!state.HasAttemptFormatColumn)
+            ExecuteNonQuery(tx, "ALTER TABLE attempts ADD COLUMN attempt_format INTEGER;");
         if (!state.HasDiagnosticsTable)
             ExecuteNonQuery(tx, """
                 CREATE TABLE IF NOT EXISTS recovery_diagnostics (
@@ -441,26 +601,96 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
                   quarantined_utc_ticks INTEGER NOT NULL
                 );
                 """);
-        if (!state.HasGrantImmutableTrigger)
+
+        // Only populate ledger_meta and stamp legacy terminal rows when migrating a pre-Option-1A ledger.
+        // A format-4 ledger whose ledger_meta table was dropped is left missing so readers fail closed.
+        if (!state.HasLedgerMetaTable && !state.HasAttemptFormatColumn)
+        {
             ExecuteNonQuery(tx, """
-                CREATE TRIGGER IF NOT EXISTS attempts_grant_immutable
-                BEFORE UPDATE OF grant_expires_utc_ticks ON attempts
-                WHEN OLD.grant_expires_utc_ticks IS NOT NEW.grant_expires_utc_ticks
-                BEGIN
-                  SELECT RAISE(ABORT, 'grant-expiry-immutable');
-                END;
+                CREATE TABLE IF NOT EXISTS ledger_meta (
+                  key TEXT PRIMARY KEY,
+                  value TEXT NOT NULL
+                );
                 """);
+            var legacyMaxFence = ExecuteScalarLong(tx,
+                "SELECT COALESCE(MAX(fence), 0) FROM attempts WHERE state IN ('qa-ready', 'abandoned');") ?? 0;
+            ExecuteNonQuery(tx, """
+                INSERT OR IGNORE INTO ledger_meta (key, value) VALUES
+                  ('created_format_version', '4'),
+                  ('legacy_max_fence', $max_fence),
+                  ('legacy_source_format', $source);
+                """,
+                ("$max_fence", legacyMaxFence.ToString(CultureInfo.InvariantCulture)),
+                ("$source", sourceFormat));
+
+            if (legacyMaxFence > 0)
+            {
+                // Stamp only genuine terminal rows matching their historical generation column shape; never stamp active rows.
+                ExecuteNonQuery(tx, """
+                    UPDATE attempts
+                    SET attempt_format = 1
+                    WHERE fence <= $max_fence
+                      AND state IN ('qa-ready', 'abandoned')
+                      AND attempt_format IS NULL
+                      AND grant_expires_utc_ticks IS NULL
+                      AND deadline_utc_ticks IS NULL
+                      AND last_observed_utc_ticks IS NULL
+                      AND high_water_pending IS NULL
+                      AND high_water_token IS NULL
+                      AND finalized_token IS NULL
+                      AND finalized_bound_utc_ticks IS NULL
+                      AND evidence_sha256 IS NULL;
+                    """, ("$max_fence", legacyMaxFence));
+                ExecuteNonQuery(tx, """
+                    UPDATE attempts
+                    SET attempt_format = 2
+                    WHERE fence <= $max_fence
+                      AND state IN ('qa-ready', 'abandoned')
+                      AND attempt_format IS NULL
+                      AND grant_expires_utc_ticks IS NOT NULL
+                      AND deadline_utc_ticks IS NOT NULL
+                      AND last_observed_utc_ticks IS NOT NULL
+                      AND high_water_pending IS NULL
+                      AND high_water_token IS NULL
+                      AND finalized_token IS NULL
+                      AND finalized_bound_utc_ticks IS NULL
+                      AND evidence_sha256 IS NULL;
+                    """, ("$max_fence", legacyMaxFence));
+                ExecuteNonQuery(tx, """
+                    UPDATE attempts
+                    SET attempt_format = 3
+                    WHERE fence <= $max_fence
+                      AND state IN ('qa-ready', 'abandoned')
+                      AND attempt_format IS NULL
+                      AND grant_expires_utc_ticks IS NOT NULL
+                      AND deadline_utc_ticks IS NOT NULL
+                      AND last_observed_utc_ticks IS NOT NULL
+                      AND high_water_pending IS NOT NULL
+                      AND high_water_token IS NULL
+                      AND finalized_token IS NULL
+                      AND (
+                        state = 'abandoned'
+                        OR (high_water_pending = 0 AND finalized_bound_utc_ticks IS NOT NULL AND evidence_sha256 IS NOT NULL)
+                      );
+                    """, ("$max_fence", legacyMaxFence));
+            }
+        }
+
+        InstallImmutabilityTriggers(tx);
     }
 
     public DispatchResult Claim(DispatchIdentity task, DateTimeOffset now, TimeSpan lease, DateTimeOffset grantExpiry)
     {
         EnsureUsable();
+        VerifyGuard();
         Contract.Require(lease > TimeSpan.Zero, "invalid-lease");
+        // Acquire dispatch.lock before BEGIN IMMEDIATE to preserve strict lock ordering.
+        using var tempGuard = AcquireGuardForObservation(out var hasVerifiedGuard);
         using var tx = BeginImmediate("claim", grantExpiry, CancellationToken.None);
         var obs = ObserveTime(now, null, null);
         if (obs.Regressed)
             throw new ProtocolException("clock-regression");
-        Expire(tx, obs.EffectiveTicks);
+        Expire(tx, obs.EffectiveTicks, hasVerifiedGuard);
 
         var matches = QueryRows(tx,
             "SELECT fence, task_key, state FROM attempts WHERE logical_key = $logical;",
@@ -494,9 +724,9 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         var fence = ExecuteScalarLong(tx, """
             INSERT INTO attempts (
               task_key, logical_key, state, deadline,
-              grant_expires_utc_ticks, deadline_utc_ticks, last_observed_utc_ticks, high_water_pending
+              grant_expires_utc_ticks, deadline_utc_ticks, last_observed_utc_ticks, high_water_pending, attempt_format
             )
-            VALUES ($key, $logical, 'claimed', $deadline, $grant, $deadline_ticks, $observed, 0)
+            VALUES ($key, $logical, 'claimed', $deadline, $grant, $deadline_ticks, $observed, 0, 4)
             RETURNING fence;
             """,
             ("$key", task.Key),
@@ -519,52 +749,32 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         CancellationToken cancellationToken)
     {
         EnsureUsable();
+        VerifyGuard();
         if (lease is { } check)
             Contract.Require(check > TimeSpan.Zero, "invalid-lease");
 
         var token = $"start:{fence}:{Guid.NewGuid():N}";
+        var inFlightKey = new InFlightKey(ledgerPath, fence, token);
         long effectiveGrantTicks = 0;
         long applicableLeaseTicks = 0;
         CommitOutcome outcome;
-        using (var tx = BeginImmediate("start", notAfter, cancellationToken))
+        InFlightFinalizations[inFlightKey] = 0;
+        try
         {
-            var attempt = ReadAttempt(tx, fence);
-            var obs = ObserveTime(now, fence, attempt);
-            if (attempt is null || attempt.State != "claimed")
+            using (var tx = BeginImmediate("start", notAfter, cancellationToken))
             {
-                Expire(tx, obs.EffectiveTicks);
-                CommitPlain(tx);
-                return StartOutcome.Unavailable;
-            }
+                var attempt = ReadAttempt(tx, fence);
+                var obs = ObserveTime(now, fence, attempt);
+                if (attempt is null || attempt.State != "claimed")
+                {
+                    Expire(tx, obs.EffectiveTicks, hasVerifiedGuard: false);
+                    CommitPlain(tx);
+                    return StartOutcome.Unavailable;
+                }
 
-            if (attempt.GrantExpiresUtcTicks is not { } persistedGrantTicks || attempt.HighWaterPending is not 0)
-            {
-                UpdateState(tx, fence, "claimed", "recovery-required", obs.EffectiveTicks);
-                CommitPlain(tx);
-                UpdateHighWater(fence, obs.EffectiveTicks);
-                return StartOutcome.Unavailable;
-            }
-
-            effectiveGrantTicks = EffectiveGrantTicks(persistedGrantTicks, notAfter);
-            if (obs.Regressed)
-            {
-                UpdateState(tx, fence, "claimed", "recovery-required", obs.EffectiveTicks);
-                CommitPlain(tx);
-                UpdateHighWater(fence, obs.EffectiveTicks);
-                return StartOutcome.ClockRegression;
-            }
-
-            if (cancellationToken.IsCancellationRequested)
-            {
-                UpdateState(tx, fence, "claimed", "abandoned", obs.EffectiveTicks);
-                CommitPlain(tx);
-                UpdateHighWater(fence, obs.EffectiveTicks);
-                return StartOutcome.Cancelled;
-            }
-
-            if (obs.EffectiveTicks >= effectiveGrantTicks)
-            {
-                if (attempt.EffectiveDeadlineTicks < effectiveGrantTicks && obs.EffectiveTicks >= attempt.EffectiveDeadlineTicks)
+                if (attempt.GrantExpiresUtcTicks is not { } persistedGrantTicks ||
+                    attempt.HighWaterPending is not 0 ||
+                    attempt.AttemptFormat is not 4)
                 {
                     UpdateState(tx, fence, "claimed", "recovery-required", obs.EffectiveTicks);
                     CommitPlain(tx);
@@ -572,60 +782,92 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
                     return StartOutcome.Unavailable;
                 }
 
-                // No call has begun, so an absolute-expiry refusal releases the claim without a start.
-                UpdateState(tx, fence, "claimed", "abandoned", obs.EffectiveTicks);
-                CommitPlain(tx);
-                UpdateHighWater(fence, obs.EffectiveTicks);
-                return StartOutcome.Expired;
+                effectiveGrantTicks = EffectiveGrantTicks(persistedGrantTicks, notAfter);
+                if (obs.Regressed)
+                {
+                    UpdateState(tx, fence, "claimed", "recovery-required", obs.EffectiveTicks);
+                    CommitPlain(tx);
+                    UpdateHighWater(fence, obs.EffectiveTicks);
+                    return StartOutcome.ClockRegression;
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    UpdateState(tx, fence, "claimed", "abandoned", obs.EffectiveTicks);
+                    CommitPlain(tx);
+                    UpdateHighWater(fence, obs.EffectiveTicks);
+                    return StartOutcome.Cancelled;
+                }
+
+                if (obs.EffectiveTicks >= effectiveGrantTicks)
+                {
+                    if (attempt.EffectiveDeadlineTicks < effectiveGrantTicks && obs.EffectiveTicks >= attempt.EffectiveDeadlineTicks)
+                    {
+                        UpdateState(tx, fence, "claimed", "recovery-required", obs.EffectiveTicks);
+                        CommitPlain(tx);
+                        UpdateHighWater(fence, obs.EffectiveTicks);
+                        return StartOutcome.Unavailable;
+                    }
+
+                    // No call has begun, so an absolute-expiry refusal releases the claim without a start.
+                    UpdateState(tx, fence, "claimed", "abandoned", obs.EffectiveTicks);
+                    CommitPlain(tx);
+                    UpdateHighWater(fence, obs.EffectiveTicks);
+                    return StartOutcome.Expired;
+                }
+
+                if (obs.EffectiveTicks >= attempt.EffectiveDeadlineTicks)
+                {
+                    UpdateState(tx, fence, "claimed", "recovery-required", obs.EffectiveTicks);
+                    CommitPlain(tx);
+                    UpdateHighWater(fence, obs.EffectiveTicks);
+                    return StartOutcome.Unavailable;
+                }
+
+                var priorLeaseDeadlineTicks = attempt.EffectiveDeadlineTicks;
+                var newDeadlineTicks = lease is { } window
+                    ? CapDeadlineTicks(obs.EffectiveTicks, window, effectiveGrantTicks)
+                    : Math.Min(priorLeaseDeadlineTicks, effectiveGrantTicks);
+                applicableLeaseTicks = Math.Min(priorLeaseDeadlineTicks, newDeadlineTicks);
+
+                var changed = ExecuteNonQuery(tx, """
+                    UPDATE attempts
+                    SET state = 'running',
+                        deadline = $deadline,
+                        deadline_utc_ticks = $deadline_ticks,
+                        last_observed_utc_ticks = $observed,
+                        high_water_pending = 1,
+                        high_water_token = $token
+                    WHERE fence = $fence AND state = 'claimed' AND attempt_format = 4 AND high_water_pending = 0;
+                    """,
+                    ("$deadline", ToLegacyUnixMs(newDeadlineTicks)),
+                    ("$deadline_ticks", newDeadlineTicks),
+                    ("$observed", obs.EffectiveTicks),
+                    ("$token", token),
+                    ("$fence", fence));
+                if (changed != 1)
+                {
+                    CommitPlain(tx);
+                    return StartOutcome.Unavailable;
+                }
+
+                Record(tx, fence, "running", obs.EffectiveTicks);
+                hooks?.AfterStateWrite?.Invoke("start");
+                outcome = CommitWithGate(tx, "start", fence, true, obs.EffectiveTicks,
+                    effectiveGrantTicks, priorLeaseDeadlineTicks, now, cancellationToken);
             }
 
-            if (obs.EffectiveTicks >= attempt.EffectiveDeadlineTicks)
+            if (outcome.Committed)
             {
-                UpdateState(tx, fence, "claimed", "recovery-required", obs.EffectiveTicks);
-                CommitPlain(tx);
-                UpdateHighWater(fence, obs.EffectiveTicks);
-                return StartOutcome.Unavailable;
+                hooks?.AfterFirstCommitBeforeFinalize?.Invoke("start");
+                var finalized = FinalizeHighWater("start", fence, token, outcome.FollowUpTicks,
+                    effectiveGrantTicks, applicableLeaseTicks, now, cancellationToken);
+                return finalized == FinalizeOutcome.Finalized ? StartOutcome.Started : StartOutcome.Unavailable;
             }
-
-            var priorLeaseDeadlineTicks = attempt.EffectiveDeadlineTicks;
-            var newDeadlineTicks = lease is { } window
-                ? CapDeadlineTicks(obs.EffectiveTicks, window, effectiveGrantTicks)
-                : Math.Min(priorLeaseDeadlineTicks, effectiveGrantTicks);
-            applicableLeaseTicks = Math.Min(priorLeaseDeadlineTicks, newDeadlineTicks);
-
-            var changed = ExecuteNonQuery(tx, """
-                UPDATE attempts
-                SET state = 'running',
-                    deadline = $deadline,
-                    deadline_utc_ticks = $deadline_ticks,
-                    last_observed_utc_ticks = $observed,
-                    high_water_pending = 1,
-                    high_water_token = $token
-                WHERE fence = $fence AND state = 'claimed' AND high_water_pending = 0;
-                """,
-                ("$deadline", ToLegacyUnixMs(newDeadlineTicks)),
-                ("$deadline_ticks", newDeadlineTicks),
-                ("$observed", obs.EffectiveTicks),
-                ("$token", token),
-                ("$fence", fence));
-            if (changed != 1)
-            {
-                CommitPlain(tx);
-                return StartOutcome.Unavailable;
-            }
-
-            Record(tx, fence, "running", obs.EffectiveTicks);
-            hooks?.AfterStateWrite?.Invoke("start");
-            outcome = CommitWithGate(tx, "start", fence, true, obs.EffectiveTicks,
-                effectiveGrantTicks, priorLeaseDeadlineTicks, now, cancellationToken);
         }
-
-        if (outcome.Committed)
+        finally
         {
-            hooks?.AfterFirstCommitBeforeFinalize?.Invoke("start");
-            var finalized = FinalizeHighWater("start", fence, token, outcome.FollowUpTicks,
-                effectiveGrantTicks, applicableLeaseTicks, now, cancellationToken);
-            return finalized == FinalizeOutcome.Finalized ? StartOutcome.Started : StartOutcome.Unavailable;
+            InFlightFinalizations.TryRemove(inFlightKey, out _);
         }
 
         if (outcome.CallbackFailed)
@@ -654,81 +896,93 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         CancellationToken cancellationToken = default)
     {
         EnsureUsable();
+        VerifyGuard();
         Contract.Require(lease > TimeSpan.Zero, "invalid-lease");
         var token = $"renew:{fence}:{Guid.NewGuid():N}";
+        var inFlightKey = new InFlightKey(ledgerPath, fence, token);
         long effectiveGrantTicks = 0;
         long applicableLeaseTicks = 0;
         CommitOutcome outcome;
-        using (var tx = BeginImmediate("renew", notAfter, cancellationToken))
+        InFlightFinalizations[inFlightKey] = 0;
+        try
         {
-            var attempt = ReadAttempt(tx, fence);
-            var obs = ObserveTime(now, fence, attempt);
-            Expire(tx, obs.EffectiveTicks);
-            attempt = ReadAttempt(tx, fence);
-            if (attempt is null || attempt.State != "running")
+            using (var tx = BeginImmediate("renew", notAfter, cancellationToken))
             {
-                CommitPlain(tx);
-                return false;
+                var attempt = ReadAttempt(tx, fence);
+                var obs = ObserveTime(now, fence, attempt);
+                Expire(tx, obs.EffectiveTicks, hasVerifiedGuard: false);
+                attempt = ReadAttempt(tx, fence);
+                if (attempt is null || attempt.State != "running")
+                {
+                    CommitPlain(tx);
+                    return false;
+                }
+
+                if (attempt.GrantExpiresUtcTicks is not { } persistedGrantTicks ||
+                    attempt.HighWaterPending is not 0 ||
+                    attempt.AttemptFormat is not 4)
+                {
+                    UpdateState(tx, fence, "running", "recovery-required", obs.EffectiveTicks);
+                    CommitPlain(tx);
+                    UpdateHighWater(fence, obs.EffectiveTicks);
+                    return false;
+                }
+
+                effectiveGrantTicks = EffectiveGrantTicks(persistedGrantTicks, notAfter);
+                if (obs.Regressed || obs.EffectiveTicks >= effectiveGrantTicks || obs.EffectiveTicks >= attempt.EffectiveDeadlineTicks)
+                {
+                    UpdateState(tx, fence, "running", "recovery-required", obs.EffectiveTicks);
+                    CommitPlain(tx);
+                    UpdateHighWater(fence, obs.EffectiveTicks);
+                    return false;
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    CommitPlain(tx);
+                    return false;
+                }
+
+                var priorLeaseDeadlineTicks = attempt.EffectiveDeadlineTicks;
+                var proposedTicks = CapDeadlineTicks(obs.EffectiveTicks, lease, effectiveGrantTicks);
+                var newDeadlineTicks = Math.Min(Math.Max(priorLeaseDeadlineTicks, proposedTicks), effectiveGrantTicks);
+                applicableLeaseTicks = Math.Min(priorLeaseDeadlineTicks, newDeadlineTicks);
+                var changed = ExecuteNonQuery(tx, """
+                    UPDATE attempts
+                    SET deadline = $deadline,
+                        deadline_utc_ticks = $deadline_ticks,
+                        last_observed_utc_ticks = $observed,
+                        high_water_pending = 1,
+                        high_water_token = $token
+                    WHERE fence = $fence AND state = 'running' AND attempt_format = 4 AND high_water_pending = 0;
+                    """,
+                    ("$deadline", ToLegacyUnixMs(newDeadlineTicks)),
+                    ("$deadline_ticks", newDeadlineTicks),
+                    ("$observed", obs.EffectiveTicks),
+                    ("$token", token),
+                    ("$fence", fence));
+                if (changed != 1)
+                {
+                    CommitPlain(tx);
+                    return false;
+                }
+
+                Record(tx, fence, "heartbeat", obs.EffectiveTicks);
+                hooks?.AfterStateWrite?.Invoke("renew");
+                outcome = CommitWithGate(tx, "renew", fence, true, obs.EffectiveTicks,
+                    effectiveGrantTicks, priorLeaseDeadlineTicks, now, cancellationToken);
             }
 
-            if (attempt.GrantExpiresUtcTicks is not { } persistedGrantTicks || attempt.HighWaterPending is not 0)
+            if (outcome.Committed)
             {
-                UpdateState(tx, fence, "running", "recovery-required", obs.EffectiveTicks);
-                CommitPlain(tx);
-                UpdateHighWater(fence, obs.EffectiveTicks);
-                return false;
+                hooks?.AfterFirstCommitBeforeFinalize?.Invoke("renew");
+                return FinalizeHighWater("renew", fence, token, outcome.FollowUpTicks,
+                    effectiveGrantTicks, applicableLeaseTicks, now, cancellationToken) == FinalizeOutcome.Finalized;
             }
-
-            effectiveGrantTicks = EffectiveGrantTicks(persistedGrantTicks, notAfter);
-            if (obs.Regressed || obs.EffectiveTicks >= effectiveGrantTicks || obs.EffectiveTicks >= attempt.EffectiveDeadlineTicks)
-            {
-                UpdateState(tx, fence, "running", "recovery-required", obs.EffectiveTicks);
-                CommitPlain(tx);
-                UpdateHighWater(fence, obs.EffectiveTicks);
-                return false;
-            }
-
-            if (cancellationToken.IsCancellationRequested)
-            {
-                CommitPlain(tx);
-                return false;
-            }
-
-            var priorLeaseDeadlineTicks = attempt.EffectiveDeadlineTicks;
-            var proposedTicks = CapDeadlineTicks(obs.EffectiveTicks, lease, effectiveGrantTicks);
-            var newDeadlineTicks = Math.Min(Math.Max(priorLeaseDeadlineTicks, proposedTicks), effectiveGrantTicks);
-            applicableLeaseTicks = Math.Min(priorLeaseDeadlineTicks, newDeadlineTicks);
-            var changed = ExecuteNonQuery(tx, """
-                UPDATE attempts
-                SET deadline = $deadline,
-                    deadline_utc_ticks = $deadline_ticks,
-                    last_observed_utc_ticks = $observed,
-                    high_water_pending = 1,
-                    high_water_token = $token
-                WHERE fence = $fence AND state = 'running' AND high_water_pending = 0;
-                """,
-                ("$deadline", ToLegacyUnixMs(newDeadlineTicks)),
-                ("$deadline_ticks", newDeadlineTicks),
-                ("$observed", obs.EffectiveTicks),
-                ("$token", token),
-                ("$fence", fence));
-            if (changed != 1)
-            {
-                CommitPlain(tx);
-                return false;
-            }
-
-            Record(tx, fence, "heartbeat", obs.EffectiveTicks);
-            hooks?.AfterStateWrite?.Invoke("renew");
-            outcome = CommitWithGate(tx, "renew", fence, true, obs.EffectiveTicks,
-                effectiveGrantTicks, priorLeaseDeadlineTicks, now, cancellationToken);
         }
-
-        if (outcome.Committed)
+        finally
         {
-            hooks?.AfterFirstCommitBeforeFinalize?.Invoke("renew");
-            return FinalizeHighWater("renew", fence, token, outcome.FollowUpTicks,
-                effectiveGrantTicks, applicableLeaseTicks, now, cancellationToken) == FinalizeOutcome.Finalized;
+            InFlightFinalizations.TryRemove(inFlightKey, out _);
         }
 
         if (outcome.CallbackFailed)
@@ -765,6 +1019,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         for (var boundAttempt = 0; boundAttempt < maxBoundAttempts; boundAttempt++)
         {
             EnsureUsable();
+            VerifyGuard();
             var slackTicks = boundAttempt == 0
                 ? 0
                 : Math.Clamp(observedDrift * 4, TimeSpan.FromMilliseconds(2).Ticks, TimeSpan.FromMilliseconds(50).Ticks);
@@ -774,7 +1029,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
             using (var tx = BeginImmediate(finalizeOp, effectiveGrantDto, cancellationToken))
             {
                 var attempt = ReadAttempt(tx, fence);
-                if (attempt is not { State: "running", HighWaterPending: 1 } ||
+                if (attempt is not { State: "running", HighWaterPending: 1, AttemptFormat: 4 } ||
                     attempt.HighWaterToken != token ||
                     attempt.GrantExpiresUtcTicks is not { } persistedGrantTicks)
                 {
@@ -821,9 +1076,11 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
                           ELSE finalized_bound_utc_ticks
                         END,
                         high_water_pending = 0,
-                        high_water_token = NULL
+                        high_water_token = NULL,
+                        finalized_token = $token
                     WHERE fence = $fence
                       AND state = 'running'
+                      AND attempt_format = 4
                       AND high_water_pending = 1
                       AND high_water_token = $token;
                     """,
@@ -838,8 +1095,19 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
                 }
 
                 hooks?.AfterStateWrite?.Invoke(finalizeOp);
-                outcome = CommitWithGate(tx, finalizeOp, fence, true, obs.EffectiveTicks,
-                    grantTicks, leaseTicks, suppliedNow, cancellationToken, boundTicks);
+                try
+                {
+                    outcome = CommitWithGate(tx, finalizeOp, fence, true, obs.EffectiveTicks,
+                        grantTicks, leaseTicks, suppliedNow, cancellationToken, boundTicks);
+                }
+                catch (ProtocolException uncertain) when (uncertain.Message == "uncertain-commit")
+                {
+                    hooks?.AfterUncertainFinalizeBeforeRecovery?.Invoke(finalizeOp);
+                    var recoveryTicks = Math.Max(txObservedTicks, Math.Max(tx1HookTicks, suppliedNow.UtcTicks));
+                    ReconcileUncertainFinalization(files, guard, fence, token,
+                        new DateTimeOffset(recoveryTicks, TimeSpan.Zero), time);
+                    throw;
+                }
             }
 
             if (outcome.Committed)
@@ -865,6 +1133,66 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         return FinalizeOutcome.Rejected;
     }
 
+    private static void ReconcileUncertainFinalization(
+        OwnerFiles files,
+        DispatchGuard? heldGuard,
+        long fence,
+        string token,
+        DateTimeOffset recoveryNow,
+        TimeProvider? time)
+    {
+        var canonicalLedgerPath = DispatchGuard.CanonicalPath(files);
+        DispatchGuard? tempGuard = null;
+        try
+        {
+            DispatchGuard? activeGuard;
+            if (heldGuard is not null)
+            {
+                if (!heldGuard.VerifyFor(canonicalLedgerPath))
+                    return;
+                activeGuard = heldGuard;
+            }
+            else
+            {
+                tempGuard = DispatchGuard.TryAcquire(files);
+                if (tempGuard is null || !tempGuard.VerifyFor(canonicalLedgerPath))
+                    return;
+                activeGuard = tempGuard;
+            }
+
+            AttemptRow? durable;
+            using (var ro = new DispatchStore(files, create: false, readOnly: true, time: time))
+            {
+                if (!ro.IsAutocommit)
+                    return;
+                using var snap = ro.BeginReadSnapshot("reconcile-finalize");
+                durable = ro.ReadAttempt(snap, fence);
+            }
+
+            if (durable is null || durable.State == "recovery-required")
+                return;
+
+            // Option 1A strict recovery: regardless of whether finalization durably committed
+            // (high_water_pending = 0, finalized_token = token) or rolled back (high_water_pending = 1),
+            // attempt fenced recovery (running -> recovery-required) while holding the verified guard.
+            if (durable.State != "running")
+                return;
+
+            using var rw = new DispatchStore(files, create: false, readOnly: false, time: time, guard: activeGuard);
+            _ = rw.RequireRecovery(fence, recoveryNow);
+            var post = rw.ReadAttempt(null, fence);
+            _ = post?.State == "recovery-required";
+        }
+        catch
+        {
+            // Never permit continuing or retrying: FinalizeHighWater always rethrows uncertain-commit.
+        }
+        finally
+        {
+            tempGuard?.Dispose();
+        }
+    }
+
     public void CancelBeforeStart(long fence, DateTimeOffset now) =>
         Change(fence, now, "claimed", "abandoned");
 
@@ -872,6 +1200,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         CancellationToken cancellationToken = default)
     {
         EnsureUsable();
+        VerifyGuard();
         var safe = normalize(evidence, "qa-ready");
         var evidenceSha256 = ProtocolJson.Digest(safe);
         CommitOutcome outcome;
@@ -879,7 +1208,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         {
             var attempt = ReadAttempt(tx, fence);
             var obs = ObserveTime(now, fence, attempt);
-            Expire(tx, obs.EffectiveTicks);
+            Expire(tx, obs.EffectiveTicks, hasVerifiedGuard: false);
             attempt = ReadAttempt(tx, fence);
             if (attempt is null || attempt.State != "running")
             {
@@ -887,7 +1216,11 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
                 return false;
             }
 
-            if (attempt.GrantExpiresUtcTicks is not { } persistedGrantTicks || attempt.HighWaterPending is not 0)
+            if (attempt.GrantExpiresUtcTicks is not { } persistedGrantTicks ||
+                attempt.HighWaterPending is not 0 ||
+                attempt.AttemptFormat is not 4 ||
+                attempt.FinalizedToken is not { } finalizedToken ||
+                !IsValidFinalizedToken(finalizedToken, fence))
             {
                 UpdateState(tx, fence, "running", "recovery-required", obs.EffectiveTicks);
                 CommitPlain(tx);
@@ -912,7 +1245,11 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
                 SET state = 'qa-ready',
                     last_observed_utc_ticks = $observed,
                     evidence_sha256 = $sha256
-                WHERE fence = $fence AND state = 'running' AND high_water_pending = 0;
+                WHERE fence = $fence
+                  AND state = 'running'
+                  AND attempt_format = 4
+                  AND high_water_pending = 0
+                  AND finalized_token IS NOT NULL;
                 """,
                 ("$observed", obs.EffectiveTicks),
                 ("$sha256", evidenceSha256),
@@ -943,11 +1280,12 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     public bool RequireRecovery(long fence, DateTimeOffset now, byte[]? diagnostic = null)
     {
         EnsureUsable();
+        VerifyGuard();
         var safe = diagnostic is null ? null : OutboxEvidence.NormalizeRecoveryDiagnostic(diagnostic);
         using var tx = BeginImmediate("require-recovery", null, CancellationToken.None);
         var attempt = ReadAttempt(tx, fence);
         var obs = ObserveTime(now, fence, attempt);
-        Expire(tx, obs.EffectiveTicks);
+        Expire(tx, obs.EffectiveTicks, hasVerifiedGuard: false);
         attempt = ReadAttempt(tx, fence);
         if (attempt is null)
         {
@@ -1022,9 +1360,12 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     public DispatchResult? Observe(DateTimeOffset now)
     {
         EnsureUsable();
+        VerifyGuard();
+        // Acquire dispatch.lock before BEGIN IMMEDIATE to preserve strict lock ordering.
+        using var tempGuard = AcquireGuardForObservation(out var hasVerifiedGuard);
         using var tx = BeginImmediate("observe", null, CancellationToken.None);
         var obs = ObserveTime(now, null, null);
-        Expire(tx, obs.EffectiveTicks);
+        Expire(tx, obs.EffectiveTicks, hasVerifiedGuard);
         var active = Active(tx);
         CommitPlain(tx);
         return active;
@@ -1054,8 +1395,16 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         var columns = QueryRows(snap, "PRAGMA table_info(attempts);", static stmt => ColumnStrictString(stmt, 1))
             .ToHashSet(StringComparer.Ordinal);
         var hasQuarantine = TableExists(snap, "evidence_quarantine");
+        var hasLedgerMeta = TableExists(snap, "ledger_meta");
+        var hasGrantExpires = columns.Contains("grant_expires_utc_ticks");
+        var hasDeadlineTicks = columns.Contains("deadline_utc_ticks");
+        var hasLastObservedTicks = columns.Contains("last_observed_utc_ticks");
         var hasHighWaterPending = columns.Contains("high_water_pending");
+        var hasHighWaterToken = columns.Contains("high_water_token");
+        var hasFinalizedToken = columns.Contains("finalized_token");
+        var hasFinalizedBound = columns.Contains("finalized_bound_utc_ticks");
         var hasEvidenceSha256 = columns.Contains("evidence_sha256");
+        var hasAttemptFormat = columns.Contains("attempt_format");
 
         if (hasQuarantine &&
             ExecuteScalarLong(snap, "SELECT 1 FROM evidence_quarantine WHERE fence = $fence LIMIT 1;",
@@ -1064,15 +1413,34 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
             throw new ProtocolException("evidence-quarantined");
         }
 
+        var grantExpr = hasGrantExpires ? "grant_expires_utc_ticks" : "NULL";
+        var deadlineExpr = hasDeadlineTicks ? "deadline_utc_ticks" : "NULL";
+        var observedExpr = hasLastObservedTicks ? "last_observed_utc_ticks" : "NULL";
         var pendingExpr = hasHighWaterPending ? "high_water_pending" : "NULL";
+        var tokenExpr = hasHighWaterToken ? "high_water_token" : "NULL";
+        var finalizedTokenExpr = hasFinalizedToken ? "finalized_token" : "NULL";
+        var boundExpr = hasFinalizedBound ? "finalized_bound_utc_ticks" : "NULL";
         var shaExpr = hasEvidenceSha256 ? "evidence_sha256" : "NULL";
+        var formatExpr = hasAttemptFormat ? "attempt_format" : "NULL";
+
         var attempts = QueryRows(snap,
-            $"SELECT state, task_key, {pendingExpr}, {shaExpr} FROM attempts WHERE fence = $fence;",
+            $"""
+            SELECT state, task_key, {grantExpr}, {deadlineExpr}, {observedExpr},
+                   {pendingExpr}, {tokenExpr}, {finalizedTokenExpr}, {boundExpr}, {shaExpr}, {formatExpr}
+            FROM attempts WHERE fence = $fence;
+            """,
             static stmt => (
                 State: ColumnStrictString(stmt, 0),
                 TaskKey: ColumnStrictString(stmt, 1),
-                HighWaterPending: ColumnStrictNullableLong(stmt, 2),
-                EvidenceSha256: ColumnStrictNullableString(stmt, 3)),
+                GrantExpiresUtcTicks: ColumnStrictNullableLong(stmt, 2),
+                DeadlineUtcTicks: ColumnStrictNullableLong(stmt, 3),
+                LastObservedUtcTicks: ColumnStrictNullableLong(stmt, 4),
+                HighWaterPending: ColumnStrictNullableLong(stmt, 5),
+                HighWaterToken: ColumnStrictNullableString(stmt, 6),
+                FinalizedToken: ColumnStrictNullableString(stmt, 7),
+                FinalizedBoundUtcTicks: ColumnStrictNullableLong(stmt, 8),
+                EvidenceSha256: ColumnStrictNullableString(stmt, 9),
+                AttemptFormat: ColumnStrictNullableLong(stmt, 10)),
             ("$fence", fence));
         if (attempts.Count == 0 || attempts[0].State != "qa-ready")
             return null;
@@ -1089,22 +1457,140 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         var history = ReadHistoryInternal(snap, fence);
         Contract.Require(history.Contains("running") && history.Count > 0 && history[^1] == "qa-ready",
             "evidence-not-public");
-        Contract.Require(attempt.HighWaterPending is null or 0, "evidence-not-public");
 
         var normalized = OutboxEvidence.Normalize(outbox.Payload, "qa-ready");
-        if (attempt.EvidenceSha256 is { } digest)
+        bool DigestValid(string? digest) =>
+            digest is not null &&
+            Contract.ValidDigest(digest) &&
+            ProtocolJson.Digest(outbox.Payload) == digest &&
+            ProtocolJson.Digest(normalized) == digest;
+
+        if (hasLedgerMeta || hasAttemptFormat || hasFinalizedToken)
         {
-            Contract.Require(
-                Contract.ValidDigest(digest) &&
-                ProtocolJson.Digest(outbox.Payload) == digest &&
-                ProtocolJson.Digest(normalized) == digest,
+            // Branch A: migrated or Option 1A ledger — require complete schema & ledger_meta, affirmative format match.
+            Contract.Require(hasLedgerMeta && hasAttemptFormat && hasFinalizedToken && hasFinalizedBound &&
+                hasHighWaterPending && hasHighWaterToken && hasEvidenceSha256 &&
+                hasGrantExpires && hasDeadlineTicks && hasLastObservedTicks,
                 "evidence-not-public");
+
+            var metaRows = QueryRows(snap,
+                "SELECT key, value FROM ledger_meta WHERE key IN ('created_format_version', 'legacy_max_fence', 'legacy_source_format');",
+                static stmt => (Key: ColumnStrictString(stmt, 0), Value: ColumnStrictString(stmt, 1)));
+            var meta = metaRows.ToDictionary(static r => r.Key, static r => r.Value, StringComparer.Ordinal);
+            string? srcFormat = null;
+            long legacyMaxFence = 0;
+            Contract.Require(
+                meta.TryGetValue("created_format_version", out var createdVer) && createdVer == "4" &&
+                meta.TryGetValue("legacy_source_format", out srcFormat) &&
+                srcFormat is "none" or "phase-2a" or "early-phase-2b" or "option-3.1" &&
+                meta.TryGetValue("legacy_max_fence", out var maxFenceRaw) &&
+                long.TryParse(maxFenceRaw, NumberStyles.None, CultureInfo.InvariantCulture, out legacyMaxFence) &&
+                legacyMaxFence >= 0 &&
+                (srcFormat != "none" || legacyMaxFence == 0),
+                "evidence-not-public");
+
+            switch (attempt.AttemptFormat)
+            {
+                case 4:
+                    Contract.Require(
+                        attempt.GrantExpiresUtcTicks is { } grant && grant > 0 &&
+                        attempt.DeadlineUtcTicks is { } dl && dl > 0 && dl <= grant &&
+                        attempt.LastObservedUtcTicks is { } obs && obs > 0 && obs < grant && obs < dl &&
+                        attempt.HighWaterPending is 0 &&
+                        attempt.HighWaterToken is null &&
+                        attempt.FinalizedToken is { } ft && IsValidFinalizedToken(ft, fence) &&
+                        attempt.FinalizedBoundUtcTicks is { } bound && bound > 0 && bound < grant && bound < dl &&
+                        DigestValid(attempt.EvidenceSha256),
+                        "evidence-not-public");
+                    break;
+                case 3:
+                    Contract.Require(
+                        srcFormat == "option-3.1" &&
+                        fence <= legacyMaxFence &&
+                        attempt.GrantExpiresUtcTicks is not null &&
+                        attempt.DeadlineUtcTicks is not null &&
+                        attempt.LastObservedUtcTicks is not null &&
+                        attempt.HighWaterPending is 0 &&
+                        attempt.HighWaterToken is null &&
+                        attempt.FinalizedToken is null &&
+                        attempt.FinalizedBoundUtcTicks is not null &&
+                        DigestValid(attempt.EvidenceSha256),
+                        "evidence-not-public");
+                    break;
+                case 2:
+                    Contract.Require(
+                        srcFormat is "early-phase-2b" or "option-3.1" &&
+                        fence <= legacyMaxFence &&
+                        attempt.GrantExpiresUtcTicks is not null &&
+                        attempt.DeadlineUtcTicks is not null &&
+                        attempt.LastObservedUtcTicks is not null &&
+                        attempt.HighWaterPending is null &&
+                        attempt.HighWaterToken is null &&
+                        attempt.FinalizedToken is null &&
+                        attempt.FinalizedBoundUtcTicks is null &&
+                        attempt.EvidenceSha256 is null,
+                        "evidence-not-public");
+                    break;
+                case 1:
+                    Contract.Require(
+                        srcFormat is "phase-2a" or "early-phase-2b" or "option-3.1" &&
+                        fence <= legacyMaxFence &&
+                        attempt.GrantExpiresUtcTicks is null &&
+                        attempt.DeadlineUtcTicks is null &&
+                        attempt.LastObservedUtcTicks is null &&
+                        attempt.HighWaterPending is null &&
+                        attempt.HighWaterToken is null &&
+                        attempt.FinalizedToken is null &&
+                        attempt.FinalizedBoundUtcTicks is null &&
+                        attempt.EvidenceSha256 is null,
+                        "evidence-not-public");
+                    break;
+                default:
+                    throw new ProtocolException("evidence-not-public");
+            }
         }
-        else if (attempt.HighWaterPending is not null)
+        else if (hasEvidenceSha256 || hasHighWaterPending || hasHighWaterToken || hasFinalizedBound)
         {
-            // New-format rows (high_water_pending IS NOT NULL) must carry an atomically bound SHA-256 digest.
-            throw new ProtocolException("evidence-not-public");
+            // Branch B: unmigrated read-only aa1256e ledger.
+            Contract.Require(hasEvidenceSha256 && hasGrantExpires && hasDeadlineTicks && hasLastObservedTicks &&
+                hasHighWaterPending && hasHighWaterToken && hasFinalizedBound,
+                "evidence-not-public");
+            var isPhase2A = attempt.GrantExpiresUtcTicks is null &&
+                attempt.DeadlineUtcTicks is null &&
+                attempt.LastObservedUtcTicks is null &&
+                attempt.HighWaterPending is null &&
+                attempt.HighWaterToken is null &&
+                attempt.FinalizedBoundUtcTicks is null &&
+                attempt.EvidenceSha256 is null;
+            var isEarlyPhase2B = attempt.GrantExpiresUtcTicks is not null &&
+                attempt.DeadlineUtcTicks is not null &&
+                attempt.LastObservedUtcTicks is not null &&
+                attempt.HighWaterPending is null &&
+                attempt.HighWaterToken is null &&
+                attempt.FinalizedBoundUtcTicks is null &&
+                attempt.EvidenceSha256 is null;
+            var isOption31 = attempt.GrantExpiresUtcTicks is not null &&
+                attempt.DeadlineUtcTicks is not null &&
+                attempt.LastObservedUtcTicks is not null &&
+                attempt.HighWaterPending is 0 &&
+                attempt.HighWaterToken is null &&
+                attempt.FinalizedBoundUtcTicks is not null &&
+                DigestValid(attempt.EvidenceSha256);
+            Contract.Require(isPhase2A || isEarlyPhase2B || isOption31, "evidence-not-public");
         }
+        else if (hasGrantExpires || hasDeadlineTicks || hasLastObservedTicks)
+        {
+            // Branch C: unmigrated read-only early Phase 2B ledger.
+            Contract.Require(hasGrantExpires && hasDeadlineTicks && hasLastObservedTicks, "evidence-not-public");
+            var allNull = attempt.GrantExpiresUtcTicks is null &&
+                attempt.DeadlineUtcTicks is null &&
+                attempt.LastObservedUtcTicks is null;
+            var allSet = attempt.GrantExpiresUtcTicks is not null &&
+                attempt.DeadlineUtcTicks is not null &&
+                attempt.LastObservedUtcTicks is not null;
+            Contract.Require(allNull || allSet, "evidence-not-public");
+        }
+        // Branch D: unmigrated read-only Phase 2A ledger (validated above).
 
         return new(outbox.Id, normalized);
     }
@@ -1136,10 +1622,11 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     private bool Change(long fence, DateTimeOffset now, string from, string to)
     {
         EnsureUsable();
+        VerifyGuard();
         using var tx = BeginImmediate($"change-{from}-{to}", null, CancellationToken.None);
         var attempt = ReadAttempt(tx, fence);
         var obs = ObserveTime(now, fence, attempt);
-        Expire(tx, obs.EffectiveTicks);
+        Expire(tx, obs.EffectiveTicks, hasVerifiedGuard: false);
         var updated = UpdateState(tx, fence, from, to, obs.EffectiveTicks);
         CommitPlain(tx);
         if (updated)
@@ -1324,12 +1811,34 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     private static long ToLegacyUnixMs(long utcTicks) =>
         new DateTimeOffset(utcTicks, TimeSpan.Zero).ToUnixTimeMilliseconds();
 
+    private static bool IsValidFinalizedToken(string token, long fence)
+    {
+        var startPrefix = $"start:{fence}:";
+        var renewPrefix = $"renew:{fence}:";
+        string hex;
+        if (token.StartsWith(startPrefix, StringComparison.Ordinal))
+            hex = token[startPrefix.Length..];
+        else if (token.StartsWith(renewPrefix, StringComparison.Ordinal))
+            hex = token[renewPrefix.Length..];
+        else
+            return false;
+        if (hex.Length != 32)
+            return false;
+        foreach (var ch in hex)
+        {
+            if (ch is not (>= '0' and <= '9' or >= 'a' and <= 'f'))
+                return false;
+        }
+        return true;
+    }
+
     private AttemptRow? ReadAttempt(ImmediateTransaction? tx, long fence)
     {
         var rows = QueryRows(tx, """
             SELECT fence, task_key, logical_key, state, deadline,
                    grant_expires_utc_ticks, deadline_utc_ticks, last_observed_utc_ticks,
-                   high_water_pending, high_water_token, finalized_bound_utc_ticks, evidence_sha256
+                   high_water_pending, high_water_token, finalized_token, finalized_bound_utc_ticks,
+                   evidence_sha256, attempt_format
             FROM attempts
             WHERE fence = $fence;
             """,
@@ -1344,13 +1853,15 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
                 ColumnStrictNullableLong(stmt, 7),
                 ColumnStrictNullableLong(stmt, 8),
                 ColumnStrictNullableString(stmt, 9),
-                ColumnStrictNullableLong(stmt, 10),
-                ColumnStrictNullableString(stmt, 11)),
+                ColumnStrictNullableString(stmt, 10),
+                ColumnStrictNullableLong(stmt, 11),
+                ColumnStrictNullableString(stmt, 12),
+                ColumnStrictNullableLong(stmt, 13)),
             ("$fence", fence));
         return rows.Count == 0 ? null : rows[0];
     }
 
-    private void Expire(ImmediateTransaction tx, long nowTicks)
+    private void Expire(ImmediateTransaction tx, long nowTicks, bool hasVerifiedGuard)
     {
         var fence = ExecuteScalarLong(tx, """
             UPDATE attempts
@@ -1363,6 +1874,8 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
               AND (
                 grant_expires_utc_ticks IS NULL
                 OR high_water_pending IS NULL
+                OR attempt_format IS NULL
+                OR attempt_format != 4
                 OR grant_expires_utc_ticks <= $now_ticks
                 OR COALESCE(deadline_utc_ticks, deadline * 10000 + $epoch_ticks) <= $now_ticks
               )
@@ -1372,6 +1885,25 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         {
             Record(tx, expiredFence, "recovery-required", nowTicks);
             UpdateHighWater(expiredFence, nowTicks);
+        }
+
+        if (hasVerifiedGuard)
+        {
+            // Only recover orphaned pending finalizations when holding a verified process guard
+            // and the exact (canonicalLedgerPath, fence, token) is not actively finalizing in-process.
+            var pendingRows = QueryRows(tx,
+                "SELECT fence, high_water_token FROM attempts WHERE state = 'running' AND high_water_pending = 1;",
+                static stmt => (Fence: raw.sqlite3_column_int64(stmt, 0), Token: ColumnStrictNullableString(stmt, 1)));
+            foreach (var (pendingFence, pendingToken) in pendingRows)
+            {
+                var inFlight = pendingToken is not null &&
+                    InFlightFinalizations.ContainsKey(new(ledgerPath, pendingFence, pendingToken));
+                if (!inFlight)
+                {
+                    UpdateState(tx, pendingFence, "running", "recovery-required", nowTicks);
+                    UpdateHighWater(pendingFence, nowTicks);
+                }
+            }
         }
     }
 
@@ -1787,6 +2319,8 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     private sealed record CommitOutcome(bool Committed, bool CallbackFailed, CommitGateStatus GateStatus, long FollowUpTicks);
     private sealed record ObservedTime(bool Regressed, long EffectiveTicks, long RawTicks);
 
+    private readonly record struct InFlightKey(string CanonicalLedgerPath, long Fence, string Token);
+
     private sealed record SchemaState(
         bool HasAttempts,
         bool HasGrantExpiresColumn,
@@ -1794,16 +2328,24 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         bool HasLastObservedTicksColumn,
         bool HasHighWaterPendingColumn,
         bool HasHighWaterTokenColumn,
+        bool HasFinalizedTokenColumn,
         bool HasFinalizedBoundColumn,
         bool HasEvidenceSha256Column,
+        bool HasAttemptFormatColumn,
         bool HasDiagnosticsTable,
         bool HasQuarantineTable,
-        bool HasGrantImmutableTrigger)
+        bool HasLedgerMetaTable,
+        bool HasGrantImmutableTrigger,
+        bool HasFormatImmutableTrigger,
+        bool HasMetaNoUpdateTrigger,
+        bool HasMetaNoDeleteTrigger)
     {
         public bool IsComplete => HasAttempts && HasGrantExpiresColumn && HasDeadlineTicksColumn &&
             HasLastObservedTicksColumn && HasHighWaterPendingColumn && HasHighWaterTokenColumn &&
-            HasFinalizedBoundColumn && HasEvidenceSha256Column && HasDiagnosticsTable &&
-            HasQuarantineTable && HasGrantImmutableTrigger;
+            HasFinalizedTokenColumn && HasFinalizedBoundColumn && HasEvidenceSha256Column &&
+            HasAttemptFormatColumn && HasDiagnosticsTable && HasQuarantineTable &&
+            HasLedgerMetaTable && HasGrantImmutableTrigger && HasFormatImmutableTrigger &&
+            HasMetaNoUpdateTrigger && HasMetaNoDeleteTrigger;
     }
 
     private sealed record AttemptRow(
@@ -1817,8 +2359,10 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         long? LastObservedUtcTicks,
         long? HighWaterPending,
         string? HighWaterToken,
+        string? FinalizedToken,
         long? FinalizedBoundUtcTicks,
-        string? EvidenceSha256)
+        string? EvidenceSha256,
+        long? AttemptFormat)
     {
         public long EffectiveDeadlineTicks =>
             DeadlineUtcTicks ?? (UnixEpochTicks + LegacyDeadlineMs * TimeSpan.TicksPerMillisecond);

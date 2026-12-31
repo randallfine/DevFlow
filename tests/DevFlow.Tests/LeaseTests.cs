@@ -1631,7 +1631,7 @@ public sealed class LeaseTests
     {
         var start = SyntheticFixture.Now;
 
-        // 1. Uncertain commit during start-finalize poisons connection and leaves high_water_pending = 1.
+        // 1. Uncertain commit during start-finalize poisons connection, keeps high_water_pending = 1, and fences recovery-required (Option 1A).
         using (var f = new SyntheticFixture())
         {
             var hooks = new DispatchStoreHooks(SimulatePostHookCommitFailure: op =>
@@ -1644,6 +1644,7 @@ public sealed class LeaseTests
             Assert.Equal("uncertain-commit", Assert.Throws<ProtocolException>(() => store.Start(1, start, TimeSpan.FromMinutes(1), Expiry)).Message);
             Assert.True(store.IsPoisoned);
             Assert.Equal(1L, ReadNullableLong(f, "high_water_pending", 1));
+            Assert.Equal("recovery-required", ReadNullableString(f, "state", 1));
         }
 
         // 2. Concurrent state change between Tx 1 and Tx 2 fails closed without clearing pending marker.
@@ -1977,6 +1978,577 @@ public sealed class LeaseTests
     private sealed class CallbackTimeProvider(Func<DateTimeOffset> now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now();
+    }
+
+    [Theory]
+    [InlineData("start-finalize", "lost-ack")]
+    [InlineData("start-finalize", "rolled-back")]
+    [InlineData("renew-finalize", "lost-ack")]
+    [InlineData("renew-finalize", "rolled-back")]
+    public async Task Option1AUncertainFinalizeStrictlyRecoversAndBlocksCaller(string finalizeOp, string modeName)
+    {
+        var mode = modeName == "lost-ack"
+            ? PostHookCommitSimulation.LostAckAfterCommit
+            : PostHookCommitSimulation.FailedRolledBackAfterHook;
+        var start = SyntheticFixture.Now;
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+
+        // Store-level verification.
+        using (var f = new SyntheticFixture())
+        {
+            var clock = new FixtureClock(start);
+            var hooks = new DispatchStoreHooks(SimulatePostHookCommitFailure: op =>
+                op == finalizeOp
+                    ? (SQLitePCL.raw.SQLITE_IOERR, SQLitePCL.raw.SQLITE_IOERR, "uncertain-finalize", mode)
+                    : null);
+            using (var guard = DispatchService.Acquire(f.Files))
+            using (var store = new DispatchStore(f.Files, create: true, time: clock, hooks: hooks, guard: guard))
+            {
+                Assert.Equal("claimed", store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry).Status);
+                if (finalizeOp == "start-finalize")
+                {
+                    Assert.Equal("uncertain-commit",
+                        Assert.Throws<ProtocolException>(() => store.Start(1, start, TimeSpan.FromMinutes(1), Expiry)).Message);
+                }
+                else
+                {
+                    Assert.True(store.Start(1, start, TimeSpan.FromMinutes(1), Expiry));
+                    clock.Now = start.AddSeconds(1);
+                    Assert.Equal("uncertain-commit",
+                        Assert.Throws<ProtocolException>(() => store.Renew(1, clock.Now, TimeSpan.FromMinutes(1), Expiry)).Message);
+                }
+                Assert.True(store.IsPoisoned);
+            }
+
+            Assert.Equal("recovery-required", ReadNullableString(f, "state", 1));
+            if (mode == PostHookCommitSimulation.LostAckAfterCommit)
+            {
+                Assert.Equal(0L, ReadNullableLong(f, "high_water_pending", 1));
+                Assert.NotNull(ReadNullableString(f, "finalized_token", 1));
+                Assert.NotNull(ReadNullableLong(f, "finalized_bound_utc_ticks", 1));
+            }
+            else
+            {
+                Assert.Equal(1L, ReadNullableLong(f, "high_water_pending", 1));
+                Assert.NotNull(ReadNullableString(f, "high_water_token", 1));
+            }
+
+            using (var reopened = new DispatchStore(f.Files, create: false, time: clock))
+            {
+                Assert.Equal(new DispatchResult("recovery-required", 1), reopened.Observe(clock.Now));
+                Assert.False(reopened.Complete(1, clock.Now, evidence, Expiry));
+                Assert.Null(reopened.ReadEvidence(1));
+                Assert.True(reopened.AbandonUncertain(1, clock.Now));
+                Assert.Equal(new DispatchResult("duplicate", 1), reopened.Claim(new("a", "a"), clock.Now, TimeSpan.FromMinutes(1), Expiry));
+            }
+        }
+
+        // DispatchService.RunOnceAsync verification (zero launch on start-finalize; zero retry on renew-finalize).
+        using (var f = new SyntheticFixture())
+        {
+            DispatchFixture.Supply(f);
+            f.Sign(f.Claims with { ExpiresAt = Expiry });
+            var clock = new AdvancingClock();
+            var executor = new DelayExecutor();
+            var hooks = new DispatchStoreHooks(SimulatePostHookCommitFailure: op =>
+                op == finalizeOp
+                    ? (SQLitePCL.raw.SQLITE_IOERR, SQLitePCL.raw.SQLITE_IOERR, "uncertain-finalize", mode)
+                    : null);
+            var timing = new DispatchTiming(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(2),
+                TimeSpan.FromMilliseconds(50), TimeSpan.FromSeconds(4));
+            var service = new DispatchService(f.Files, new FixtureSource(() => f.EnvelopeBytes), new FixtureTarget(),
+                executor, clock, simulation: true, timing, storeHooks: hooks);
+
+            Assert.Equal("uncertain-commit",
+                (await Assert.ThrowsAsync<ProtocolException>(() => service.RunOnceAsync())).Message);
+            Assert.Equal(finalizeOp == "start-finalize" ? 0 : 1, executor.Calls);
+
+            using var statusOut = new StringWriter();
+            Assert.Equal(1, DispatchCli.Run(["status", f.Root], statusOut));
+            Assert.Contains("recovery-required; fence=1", statusOut.ToString());
+            Assert.Equal(new DispatchResult("recovery-required", 1), await service.RunOnceAsync());
+            Assert.Equal(finalizeOp == "start-finalize" ? 0 : 1, executor.Calls);
+        }
+    }
+
+    [Theory]
+    [InlineData("rolled-back")]
+    [InlineData("lost-ack")]
+    public void Option1AFailedRecoveryWriteBlocksCallerAndMatchesResidualContract(string modeName)
+    {
+        var mode = modeName == "lost-ack"
+            ? PostHookCommitSimulation.LostAckAfterCommit
+            : PostHookCommitSimulation.FailedRolledBackAfterHook;
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var lease = TimeSpan.FromMinutes(1);
+        var clock = new FixtureClock(start);
+        var hooks = new DispatchStoreHooks(
+            SimulatePostHookCommitFailure: op =>
+                op == "start-finalize"
+                    ? (SQLitePCL.raw.SQLITE_IOERR, SQLitePCL.raw.SQLITE_IOERR, "uncertain-finalize", mode)
+                    : null,
+            AfterUncertainFinalizeBeforeRecovery: op =>
+            {
+                if (op == "start-finalize")
+                {
+                    using var admin = OpenAdmin(f);
+                    using var block = admin.CreateCommand();
+                    block.CommandText = """
+                        CREATE TRIGGER test_block_recovery
+                        BEFORE UPDATE OF state ON attempts
+                        WHEN NEW.state = 'recovery-required'
+                        BEGIN
+                          SELECT RAISE(ABORT, 'injected-recovery-failure');
+                        END;
+                        """;
+                    block.ExecuteNonQuery();
+                }
+            });
+
+        using (var guard = DispatchService.Acquire(f.Files))
+        using (var store = new DispatchStore(f.Files, create: true, time: clock, hooks: hooks, guard: guard))
+        {
+            Assert.Equal("claimed", store.Claim(new("a", "a"), start, lease, Expiry).Status);
+            Assert.Equal("uncertain-commit",
+                Assert.Throws<ProtocolException>(() => store.Start(1, start, lease, Expiry)).Message);
+            Assert.True(store.IsPoisoned);
+        }
+
+        // Remove the injected trigger so fresh callers can run normally.
+        using (var admin = OpenAdmin(f))
+        using (var drop = admin.CreateCommand())
+        {
+            drop.CommandText = "DROP TRIGGER test_block_recovery;";
+            drop.ExecuteNonQuery();
+        }
+
+        if (mode == PostHookCommitSimulation.FailedRolledBackAfterHook)
+        {
+            // Rolled-back finalization left high_water_pending = 1 -> next guarded caller recovers immediately even with valid lease.
+            Assert.Equal("running", ReadNullableString(f, "state", 1));
+            Assert.Equal(1L, ReadNullableLong(f, "high_water_pending", 1));
+            using var guard = DispatchService.Acquire(f.Files);
+            using var reopened = new DispatchStore(f.Files, create: false, time: clock, guard: guard);
+            Assert.Equal(new DispatchResult("recovery-required", 1), reopened.Observe(start.AddSeconds(1)));
+            Assert.Equal("recovery-required", ReadNullableString(f, "state", 1));
+        }
+        else
+        {
+            // Owner-accepted Option 1A indistinguishable durable-commit residual:
+            // high_water_pending = 0 and finalized_token persisted -> fresh caller observes dispatcher-busy until lease expiry.
+            Assert.Equal("running", ReadNullableString(f, "state", 1));
+            Assert.Equal(0L, ReadNullableLong(f, "high_water_pending", 1));
+            var finalizedToken = ReadNullableString(f, "finalized_token", 1);
+            Assert.NotNull(finalizedToken);
+            Assert.StartsWith("start:1:", finalizedToken);
+            var bound = ReadNullableLong(f, "finalized_bound_utc_ticks", 1);
+            Assert.NotNull(bound);
+
+            using (var guard = DispatchService.Acquire(f.Files))
+            using (var reopened = new DispatchStore(f.Files, create: false, time: clock, guard: guard))
+            {
+                Assert.Equal(new DispatchResult("dispatcher-busy", 1), reopened.Observe(start.AddSeconds(1)));
+                // Clock regressed below finalized_bound_utc_ticks still fails closed on Complete.
+                clock.Now = new DateTimeOffset(bound.Value - 1, TimeSpan.Zero);
+                Assert.False(reopened.Complete(1, clock.Now, DispatchEvidence.FromResult(new FakeExecutor().Execute()), Expiry));
+                Assert.Equal("recovery-required", ReadNullableString(f, "state", 1));
+            }
+        }
+    }
+
+    [Fact]
+    public void Option1AOrdinarySuccessPersistsFinalizedTokenAndPostExpiryReadableEvidence()
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var expiry = start.AddSeconds(5);
+        var clock = new FixtureClock(start);
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+
+        using (var guard = DispatchService.Acquire(f.Files))
+        using (var store = new DispatchStore(f.Files, create: true, time: clock, guard: guard))
+        {
+            Assert.Equal("claimed", store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), expiry).Status);
+            Assert.True(store.Start(1, start, TimeSpan.FromMinutes(1), expiry));
+            var startToken = ReadNullableString(f, "finalized_token", 1);
+            Assert.NotNull(startToken);
+            Assert.StartsWith("start:1:", startToken);
+            Assert.Equal(4L, ReadNullableLong(f, "attempt_format", 1));
+
+            clock.Now = start.AddSeconds(1);
+            Assert.True(store.Renew(1, clock.Now, TimeSpan.FromMinutes(1), expiry));
+            var renewToken = ReadNullableString(f, "finalized_token", 1);
+            Assert.NotNull(renewToken);
+            Assert.StartsWith("renew:1:", renewToken);
+            Assert.NotEqual(startToken, renewToken);
+
+            clock.Now = start.AddSeconds(2);
+            Assert.True(store.Complete(1, clock.Now, evidence, expiry));
+        }
+
+        // Readable post-expiry via both API and CLI.
+        clock.Now = expiry.AddHours(1);
+        using (var ro = new DispatchStore(f.Files, create: false, readOnly: true, time: clock))
+            Assert.NotNull(ro.ReadEvidence(1));
+        using var cliOut = new StringWriter();
+        Assert.Equal(0, DispatchCli.Run(["evidence", f.Root, "1"], cliOut));
+    }
+
+    [Theory]
+    [InlineData("strip-sha-and-pending")]
+    [InlineData("strip-finalized-token")]
+    [InlineData("corrupt-format-null")]
+    [InlineData("corrupt-format-3")]
+    [InlineData("corrupt-format-99")]
+    [InlineData("pending-still-1")]
+    [InlineData("high-water-token-non-null")]
+    [InlineData("drop-ledger-meta")]
+    [InlineData("delete-legacy-max-fence")]
+    public void Option1APartialMetadataLossOnFormat4RejectedByApiAndCli(string tamperMode)
+    {
+        using var f = new SyntheticFixture();
+        var start = SyntheticFixture.Now;
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+
+        using (var guard = DispatchService.Acquire(f.Files))
+        using (var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(start), guard: guard))
+        {
+            Assert.Equal("claimed", store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry).Status);
+            Assert.True(store.Start(1, start, TimeSpan.FromMinutes(1), Expiry));
+            Assert.True(store.Complete(1, start, evidence, Expiry));
+        }
+
+        using (var admin = OpenAdmin(f))
+        using (var cmd = admin.CreateCommand())
+        {
+            cmd.CommandText = tamperMode switch
+            {
+                "strip-sha-and-pending" => "UPDATE attempts SET evidence_sha256 = NULL, high_water_pending = NULL, high_water_token = NULL WHERE fence = 1;",
+                "strip-finalized-token" => "UPDATE attempts SET finalized_token = NULL WHERE fence = 1;",
+                "corrupt-format-null" => "DROP TRIGGER attempts_format_immutable; UPDATE attempts SET attempt_format = NULL WHERE fence = 1;",
+                "corrupt-format-3" => "DROP TRIGGER attempts_format_immutable; UPDATE attempts SET attempt_format = 3 WHERE fence = 1;",
+                "corrupt-format-99" => "DROP TRIGGER attempts_format_immutable; UPDATE attempts SET attempt_format = 99 WHERE fence = 1;",
+                "pending-still-1" => "UPDATE attempts SET high_water_pending = 1 WHERE fence = 1;",
+                "high-water-token-non-null" => "UPDATE attempts SET high_water_token = 'start:1:00000000000000000000000000000000' WHERE fence = 1;",
+                "drop-ledger-meta" => "DROP TABLE ledger_meta;",
+                "delete-legacy-max-fence" => "DROP TRIGGER ledger_meta_no_delete; DELETE FROM ledger_meta WHERE key = 'legacy_max_fence';",
+                _ => throw new ArgumentOutOfRangeException(nameof(tamperMode))
+            };
+            cmd.ExecuteNonQuery();
+        }
+
+        using (var ro = new DispatchStore(f.Files, create: false, readOnly: true))
+            Assert.Equal("evidence-not-public", Assert.Throws<ProtocolException>(() => ro.ReadEvidence(1)).Message);
+
+        using var cliOut = new StringWriter();
+        Assert.Equal(1, DispatchCli.Run(["evidence", f.Root, "1"], cliOut));
+        Assert.Equal("blocked: evidence-not-public", cliOut.ToString().Trim());
+
+        if (tamperMode is "drop-ledger-meta" or "delete-legacy-max-fence")
+        {
+            // Even a RW reopen must not silently recreate ledger_meta / legacy_max_fence for a format-4 DB.
+            using var rw = new DispatchStore(f.Files, create: false, time: new FixtureClock(start));
+            Assert.Equal("evidence-not-public", Assert.Throws<ProtocolException>(() => rw.ReadEvidence(1)).Message);
+        }
+    }
+
+    [Fact]
+    public void Option1AGenuineHistoricalGenerationsMigratedAffirmativelyAndActiveLegacyFailsClosed()
+    {
+        var now = SyntheticFixture.Now;
+        var validQa = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+        var validSha = ProtocolJson.Digest(validQa);
+
+        // 1. Mixed multi-generation aa1256e ledger: fence 1 (Phase 2A), fence 2 (early Phase 2B), fence 3 (Option 3.1).
+        using (var f = new SyntheticFixture())
+        {
+            using var initial = f.Files.OpenStateFile("dispatcher.db", FileShare.ReadWrite);
+            initial.Dispose();
+            using (var admin = OpenAdmin(f))
+            using (var cmd = admin.CreateCommand())
+            {
+                cmd.CommandText = """
+                    CREATE TABLE attempts (
+                      fence INTEGER PRIMARY KEY AUTOINCREMENT,
+                      task_key TEXT NOT NULL UNIQUE,
+                      logical_key TEXT NOT NULL UNIQUE,
+                      state TEXT NOT NULL CHECK (state IN ('claimed','running','recovery-required','qa-ready','abandoned')),
+                      deadline INTEGER NOT NULL,
+                      grant_expires_utc_ticks INTEGER,
+                      deadline_utc_ticks INTEGER,
+                      last_observed_utc_ticks INTEGER,
+                      high_water_pending INTEGER,
+                      high_water_token TEXT,
+                      finalized_bound_utc_ticks INTEGER,
+                      evidence_sha256 TEXT
+                    );
+                    CREATE UNIQUE INDEX one_active ON attempts ((1))
+                      WHERE state IN ('claimed', 'running', 'recovery-required');
+                    CREATE TABLE history (
+                      event INTEGER PRIMARY KEY AUTOINCREMENT,
+                      fence INTEGER NOT NULL REFERENCES attempts(fence),
+                      state TEXT NOT NULL,
+                      at_utc_ms INTEGER NOT NULL
+                    );
+                    CREATE TABLE outbox (
+                      fence INTEGER PRIMARY KEY REFERENCES attempts(fence),
+                      evidence_id TEXT NOT NULL UNIQUE,
+                      payload BLOB NOT NULL
+                    );
+                    INSERT INTO attempts (fence, task_key, logical_key, state, deadline)
+                    VALUES (1, 'k1', 'l1', 'qa-ready', $dl);
+                    INSERT INTO attempts (fence, task_key, logical_key, state, deadline, grant_expires_utc_ticks, deadline_utc_ticks, last_observed_utc_ticks)
+                    VALUES (2, 'k2', 'l2', 'qa-ready', $dl, $g, $dlt, $obs);
+                    INSERT INTO attempts (fence, task_key, logical_key, state, deadline, grant_expires_utc_ticks, deadline_utc_ticks, last_observed_utc_ticks, high_water_pending, finalized_bound_utc_ticks, evidence_sha256)
+                    VALUES (3, 'k3', 'l3', 'qa-ready', $dl, $g, $dlt, $obs, 0, $obs, $sha);
+                    INSERT INTO history (fence, state, at_utc_ms) VALUES
+                      (1, 'claimed', $at), (1, 'running', $at), (1, 'qa-ready', $at),
+                      (2, 'claimed', $at), (2, 'running', $at), (2, 'qa-ready', $at),
+                      (3, 'claimed', $at), (3, 'running', $at), (3, 'qa-ready', $at);
+                    INSERT INTO outbox (fence, evidence_id, payload) VALUES
+                      (1, 'qa-k1', $p), (2, 'qa-k2', $p), (3, 'qa-k3', $p);
+                    """;
+                cmd.Parameters.AddWithValue("$dl", now.AddHours(1).ToUnixTimeMilliseconds());
+                cmd.Parameters.AddWithValue("$g", Expiry.UtcTicks);
+                cmd.Parameters.AddWithValue("$dlt", now.AddMinutes(1).UtcTicks);
+                cmd.Parameters.AddWithValue("$obs", now.UtcTicks);
+                cmd.Parameters.AddWithValue("$sha", validSha);
+                cmd.Parameters.AddWithValue("$at", now.ToUnixTimeMilliseconds());
+                cmd.Parameters.AddWithValue("$p", validQa);
+                cmd.ExecuteNonQuery();
+            }
+
+            // Readable BEFORE migration (Branch B).
+            using (var roBefore = new DispatchStore(f.Files, create: false, readOnly: true))
+            {
+                Assert.NotNull(roBefore.ReadEvidence(1));
+                Assert.NotNull(roBefore.ReadEvidence(2));
+                Assert.NotNull(roBefore.ReadEvidence(3));
+            }
+
+            // Migrate atomically via RW open.
+            using (var guard = DispatchService.Acquire(f.Files))
+            using (var rw = new DispatchStore(f.Files, create: false, time: new FixtureClock(now), guard: guard))
+            {
+                Assert.Equal(1L, ReadNullableLong(f, "attempt_format", 1));
+                Assert.Equal(2L, ReadNullableLong(f, "attempt_format", 2));
+                Assert.Equal(3L, ReadNullableLong(f, "attempt_format", 3));
+                Assert.Null(ReadNullableString(f, "finalized_token", 3));
+
+                Assert.NotNull(rw.ReadEvidence(1));
+                Assert.NotNull(rw.ReadEvidence(2));
+                Assert.NotNull(rw.ReadEvidence(3));
+                Assert.Equal(new DispatchResult("duplicate", 1), rw.Claim(new("k1", "l1"), now, TimeSpan.FromMinutes(1), Expiry));
+                Assert.Equal(new DispatchResult("duplicate", 2), rw.Claim(new("k2", "l2"), now, TimeSpan.FromMinutes(1), Expiry));
+                Assert.Equal(new DispatchResult("duplicate", 3), rw.Claim(new("k3", "l3"), now, TimeSpan.FromMinutes(1), Expiry));
+
+                // New claim gets attempt_format = 4 and requires valid finalized_token.
+                Assert.Equal(new DispatchResult("claimed", 4), rw.Claim(new("k4", "l4"), now, TimeSpan.FromMinutes(1), Expiry));
+                Assert.Equal(4L, ReadNullableLong(f, "attempt_format", 4));
+                Assert.True(rw.Start(4, now, TimeSpan.FromMinutes(1), Expiry));
+                Assert.True(rw.Complete(4, now, validQa, Expiry));
+                Assert.NotNull(rw.ReadEvidence(4));
+            }
+
+            // Immutability triggers block ledger_meta update/delete and attempt_format tampering.
+            using (var admin = OpenAdmin(f))
+            {
+                using (var u = admin.CreateCommand())
+                {
+                    u.CommandText = "UPDATE ledger_meta SET value = '99' WHERE key = 'legacy_max_fence';";
+                    Assert.Contains("ledger-meta-immutable", Assert.Throws<SqliteException>(() => u.ExecuteNonQuery()).Message);
+                }
+                using (var d = admin.CreateCommand())
+                {
+                    d.CommandText = "DELETE FROM ledger_meta WHERE key = 'legacy_max_fence';";
+                    Assert.Contains("ledger-meta-immutable", Assert.Throws<SqliteException>(() => d.ExecuteNonQuery()).Message);
+                }
+                using (var fmt = admin.CreateCommand())
+                {
+                    fmt.CommandText = "UPDATE attempts SET attempt_format = 4 WHERE fence = 3;";
+                    Assert.Contains("attempt-format-immutable", Assert.Throws<SqliteException>(() => fmt.ExecuteNonQuery()).Message);
+                }
+                using (var claimFmt = admin.CreateCommand())
+                {
+                    claimFmt.CommandText = "DROP TRIGGER attempts_format_immutable; UPDATE attempts SET attempt_format = 3, finalized_token = NULL WHERE fence = 4;";
+                    claimFmt.ExecuteNonQuery();
+                }
+                using (var roTampered = new DispatchStore(f.Files, create: false, readOnly: true))
+                    Assert.Equal("evidence-not-public", Assert.Throws<ProtocolException>(() => roTampered.ReadEvidence(4)).Message);
+            }
+        }
+
+        // 2. Active aa1256e row (grant + high_water_pending = 0, attempt_format NULL) fails closed.
+        using (var f = new SyntheticFixture())
+        {
+            CreateLegacyPhase2ADb(f, "running", now.AddHours(1).ToUnixTimeMilliseconds(), null);
+            using (var admin = OpenAdmin(f))
+            using (var cmd = admin.CreateCommand())
+            {
+                cmd.CommandText = """
+                    ALTER TABLE attempts ADD COLUMN grant_expires_utc_ticks INTEGER;
+                    ALTER TABLE attempts ADD COLUMN deadline_utc_ticks INTEGER;
+                    ALTER TABLE attempts ADD COLUMN last_observed_utc_ticks INTEGER;
+                    ALTER TABLE attempts ADD COLUMN high_water_pending INTEGER;
+                    ALTER TABLE attempts ADD COLUMN high_water_token TEXT;
+                    ALTER TABLE attempts ADD COLUMN finalized_bound_utc_ticks INTEGER;
+                    ALTER TABLE attempts ADD COLUMN evidence_sha256 TEXT;
+                    UPDATE attempts
+                    SET grant_expires_utc_ticks = $g, deadline_utc_ticks = $dl, last_observed_utc_ticks = $obs,
+                        high_water_pending = 0, finalized_bound_utc_ticks = $obs
+                    WHERE fence = 1;
+                    """;
+                cmd.Parameters.AddWithValue("$g", Expiry.UtcTicks);
+                cmd.Parameters.AddWithValue("$dl", now.AddMinutes(1).UtcTicks);
+                cmd.Parameters.AddWithValue("$obs", now.UtcTicks);
+                cmd.ExecuteNonQuery();
+            }
+
+            using var guard = DispatchService.Acquire(f.Files);
+            using var rw = new DispatchStore(f.Files, create: false, time: new FixtureClock(now), guard: guard);
+            Assert.Null(ReadNullableLong(f, "attempt_format", 1));
+            using (var admin = OpenAdmin(f))
+            using (var forge = admin.CreateCommand())
+            {
+                forge.CommandText = "UPDATE attempts SET attempt_format = 4 WHERE fence = 1;";
+                Assert.Contains("attempt-format-immutable", Assert.Throws<SqliteException>(() => forge.ExecuteNonQuery()).Message);
+            }
+            Assert.Equal(new DispatchResult("recovery-required", 1), rw.Observe(now));
+            Assert.Equal("recovery-required", ReadNullableString(f, "state", 1));
+        }
+
+        // 3. Complete rejects missing or malformed finalized_token on format-4 row.
+        using (var f = new SyntheticFixture())
+        {
+            using var guard = DispatchService.Acquire(f.Files);
+            using var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(now), guard: guard);
+            Assert.Equal("claimed", store.Claim(new("a", "a"), now, TimeSpan.FromMinutes(1), Expiry).Status);
+            Assert.True(store.Start(1, now, TimeSpan.FromMinutes(1), Expiry));
+            using (var admin = OpenAdmin(f))
+            using (var cmd = admin.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE attempts SET finalized_token = 'forged:1:bad' WHERE fence = 1;";
+                cmd.ExecuteNonQuery();
+            }
+            Assert.False(store.Complete(1, now, validQa, Expiry));
+            Assert.Equal("recovery-required", ReadNullableString(f, "state", 1));
+            Assert.Null(store.ReadEvidence(1));
+        }
+    }
+
+    [Fact]
+    public async Task Option1ADispatchGuardValidationAndInFlightProtection()
+    {
+        var now = SyntheticFixture.Now;
+        using var f1 = new SyntheticFixture();
+        using var f2 = new SyntheticFixture();
+
+        // 1. Disposed guard fails closed.
+        var disposedGuard = DispatchService.Acquire(f1.Files);
+        disposedGuard.Dispose();
+        Assert.Equal("dispatch-guard-invalid",
+            Assert.Throws<ProtocolException>(() => new DispatchStore(f1.Files, create: true, guard: disposedGuard)).Message);
+
+        // 2. Wrong-ledger guard fails closed.
+        using (var otherGuard = DispatchService.Acquire(f2.Files))
+        {
+            Assert.Equal("dispatch-guard-invalid",
+                Assert.Throws<ProtocolException>(() => new DispatchStore(f1.Files, create: true, guard: otherGuard)).Message);
+        }
+
+        // 3. Mid-operation disposed guard fails closed.
+        using (var liveGuard = DispatchService.Acquire(f1.Files))
+        using (var store = new DispatchStore(f1.Files, create: true, time: new FixtureClock(now), guard: liveGuard))
+        {
+            liveGuard.Dispose();
+            Assert.Equal("dispatch-guard-invalid",
+                Assert.Throws<ProtocolException>(() => store.Claim(new("a", "a"), now, TimeSpan.FromMinutes(1), Expiry)).Message);
+        }
+
+        // 4. Same-process legitimate in-flight finalization is NOT preempted by Observe.
+        using (var f3 = new SyntheticFixture())
+        {
+            var observedDuringFinalize = false;
+            DispatchResult? duringResult = null;
+            var hooks = new DispatchStoreHooks(AfterFirstCommitBeforeFinalize: op =>
+            {
+                if (op == "start")
+                {
+                    observedDuringFinalize = true;
+                    using var observer = new DispatchStore(f3.Files, create: false, time: new FixtureClock(now));
+                    duringResult = observer.Observe(now);
+                }
+            });
+            using var guard = DispatchService.Acquire(f3.Files);
+            using var store = new DispatchStore(f3.Files, create: true, time: new FixtureClock(now), hooks: hooks, guard: guard);
+            Assert.Equal("claimed", store.Claim(new("a", "a"), now, TimeSpan.FromMinutes(1), Expiry).Status);
+            Assert.True(store.Start(1, now, TimeSpan.FromMinutes(1), Expiry));
+            Assert.True(observedDuringFinalize);
+            Assert.Equal(new DispatchResult("dispatcher-busy", 1), duringResult);
+            Assert.True(store.Complete(1, now, DispatchEvidence.FromResult(new FakeExecutor().Execute()), Expiry));
+            Assert.NotNull(store.ReadEvidence(1));
+        }
+
+        // 5. Orphaned running + high_water_pending = 1 with valid remaining lease recovers immediately via Claim and RunOnceAsync (0 invocations).
+        using (var f4 = new SyntheticFixture())
+        {
+            DispatchFixture.Supply(f4);
+            f4.Sign(f4.Claims with { ExpiresAt = Expiry });
+            var clock = new FixtureClock(now);
+            using (var guard = DispatchService.Acquire(f4.Files))
+            using (var store = new DispatchStore(f4.Files, create: true, time: clock, guard: guard))
+            {
+                Assert.Equal("claimed", store.Claim(new("a", "a"), now, TimeSpan.FromMinutes(1), Expiry).Status);
+                Assert.True(store.Start(1, now, TimeSpan.FromMinutes(1), Expiry));
+            }
+            using (var admin = OpenAdmin(f4))
+            using (var orphan = admin.CreateCommand())
+            {
+                orphan.CommandText = "UPDATE attempts SET high_water_pending = 1, high_water_token = 'start:1:11111111111111111111111111111111' WHERE fence = 1;";
+                orphan.ExecuteNonQuery();
+            }
+
+            // Valid remaining lease (+59s left on 1-minute lease).
+            var next = now.AddSeconds(1);
+            using (var guard = DispatchService.Acquire(f4.Files))
+            using (var claimStore = new DispatchStore(f4.Files, create: false, time: new FixtureClock(next), guard: guard))
+            {
+                Assert.Equal(new DispatchResult("recovery-required", 1),
+                    claimStore.Claim(new("b", "b"), next, TimeSpan.FromMinutes(1), Expiry));
+                Assert.Equal(1L, ReadNullableLong(f4, "high_water_pending", 1));
+                Assert.Equal("recovery-required", ReadNullableString(f4, "state", 1));
+            }
+        }
+
+        using (var f5 = new SyntheticFixture())
+        {
+            DispatchFixture.Supply(f5);
+            f5.Sign(f5.Claims with { ExpiresAt = Expiry });
+            var clock = new FixtureClock(now);
+            var settings = DispatchSettings.Read(f5.Files);
+            var verified = ApprovalGate.Verify(f5.EnvelopeBytes, f5.Files, now, settings.OwnerKeySha256);
+            using (var guard = DispatchService.Acquire(f5.Files))
+            using (var store = new DispatchStore(f5.Files, create: true, time: clock, guard: guard))
+            {
+                Assert.Equal("claimed", store.Claim(DispatchIdentity.From(verified), now, TimeSpan.FromMinutes(1), Expiry).Status);
+                Assert.True(store.Start(1, now, TimeSpan.FromMinutes(1), Expiry));
+            }
+            using (var admin = OpenAdmin(f5))
+            using (var orphan = admin.CreateCommand())
+            {
+                orphan.CommandText = "UPDATE attempts SET high_water_pending = 1, high_water_token = 'start:1:22222222222222222222222222222222' WHERE fence = 1;";
+                orphan.ExecuteNonQuery();
+            }
+
+            var executor = new FixtureExecutor();
+            var service = new DispatchService(f5.Files, new FixtureSource(() => f5.EnvelopeBytes), new FixtureTarget(),
+                executor, new FixtureClock(now.AddSeconds(1)), simulation: true);
+            Assert.Equal(new DispatchResult("recovery-required", 1), await service.RunOnceAsync());
+            Assert.Equal(0, executor.Calls);
+            Assert.Equal(1L, ReadNullableLong(f5, "high_water_pending", 1));
+            Assert.Equal("recovery-required", ReadNullableString(f5, "state", 1));
+        }
     }
 
     [Fact]
