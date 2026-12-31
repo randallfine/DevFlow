@@ -170,10 +170,12 @@ public sealed class DispatchTests
         var now = new FixtureClock(SyntheticFixture.Now);
         Assert.Equal(new DispatchResult("recovery-required", 1), Service(f, executor, now).RunOnce());
         Assert.Equal(new DispatchResult("recovery-required", 1), Service(f, executor, now).RunOnce());
-        using var store = new DispatchStore(f.Files, create: false);
-        Assert.False(store.AbandonUncertain(2, now.GetUtcNow()));
-        Assert.True(store.AbandonUncertain(1, now.GetUtcNow()));
-        Assert.Null(store.ReadEvidence(1));
+        using (var store = new DispatchStore(f.Files, create: false))
+        {
+            Assert.False(store.AbandonUncertain(2, now.GetUtcNow()));
+            Assert.True(store.AbandonUncertain(1, now.GetUtcNow()));
+            Assert.Null(store.ReadEvidence(1));
+        }
         Assert.Equal(new DispatchResult("duplicate", 1), Service(f, executor, now).RunOnce());
         Assert.Equal(1, executor.Calls);
     }

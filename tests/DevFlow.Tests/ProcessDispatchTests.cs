@@ -171,9 +171,12 @@ public sealed class ProcessDispatchTests(ITestOutputHelper output)
             Assert.Equal(1, DispatchCli.Run(["status", f.Root], statusOut));
             Assert.Contains("dispatcher-busy", statusOut.ToString());
 
-            // Un-guarded observer also cannot preempt while worker holds dispatch.lock.
-            using (var observer = new DispatchStore(f.Files, create: false, time: new FixtureClock(SyntheticFixture.Now.AddSeconds(9))))
-                Assert.Equal(new DispatchResult("dispatcher-busy", 1), observer.Observe(SyntheticFixture.Now.AddSeconds(9)));
+            // Direct read-write store without guard fails closed with dispatcher-busy even past lease deadline;
+            // read-only observation remains available without mutation.
+            Assert.Equal("dispatcher-busy", Assert.Throws<ProtocolException>(() =>
+                new DispatchStore(f.Files, create: false, time: new FixtureClock(SyntheticFixture.Now.AddMinutes(5)))).Message);
+            using (var roDuring = new DispatchStore(f.Files, create: false, readOnly: true, time: new FixtureClock(SyntheticFixture.Now.AddMinutes(5))))
+                Assert.Equal(new DispatchResult("dispatcher-busy", 1), roDuring.Observe(SyntheticFixture.Now.AddMinutes(5)));
 
             File.WriteAllText(Path.Combine(f.Root, "hw-start-release"), "go");
             Assert.True(worker.WaitForExit(10000));

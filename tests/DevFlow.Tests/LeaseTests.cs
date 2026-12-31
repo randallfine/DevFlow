@@ -1329,14 +1329,15 @@ public sealed class LeaseTests
                     ? (SQLitePCL.raw.SQLITE_IOERR, SQLitePCL.raw.SQLITE_IOERR, "lost-ack",
                         PostHookCommitSimulation.LostAckAfterCommit)
                     : null);
-            using var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(start), hooks: hooks);
+            using var guard = DispatchService.Acquire(f.Files);
+            using var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(start), hooks: hooks, guard: guard);
             Assert.Equal("claimed", store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry).Status);
             Assert.True(store.Start(1, start, TimeSpan.FromMinutes(1), Expiry));
             Assert.Equal("uncertain-commit", Assert.Throws<ProtocolException>(() => store.Complete(1, start, evidence, Expiry)).Message);
             Assert.True(store.IsPoisoned);
             Assert.Equal("dispatch-store-poisoned", Assert.Throws<ProtocolException>(() => store.ReadEvidence(1)).Message);
 
-            var reconciled = DispatchStore.ReconcileUncertainCompletion(f.Files, 1, evidence, start, new FixtureClock(start));
+            var reconciled = DispatchStore.ReconcileUncertainCompletion(f.Files, 1, evidence, start, new FixtureClock(start), guard: guard);
             Assert.Equal(CommitReconciliationStatus.CommittedVerified, reconciled.Status);
             Assert.NotNull(reconciled.Evidence);
         }
@@ -1349,13 +1350,14 @@ public sealed class LeaseTests
                     ? (SQLitePCL.raw.SQLITE_IOERR, SQLitePCL.raw.SQLITE_IOERR, "rolled-back",
                         PostHookCommitSimulation.FailedRolledBackAfterHook)
                     : null);
-            using var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(start), hooks: hooks);
+            using var guard = DispatchService.Acquire(f.Files);
+            using var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(start), hooks: hooks, guard: guard);
             Assert.Equal("claimed", store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry).Status);
             Assert.True(store.Start(1, start, TimeSpan.FromMinutes(1), Expiry));
             Assert.Equal("uncertain-commit", Assert.Throws<ProtocolException>(() => store.Complete(1, start, evidence, Expiry)).Message);
             Assert.True(store.IsPoisoned);
 
-            var reconciled = DispatchStore.ReconcileUncertainCompletion(f.Files, 1, evidence, start, new FixtureClock(start));
+            var reconciled = DispatchStore.ReconcileUncertainCompletion(f.Files, 1, evidence, start, new FixtureClock(start), guard: guard);
             Assert.Equal(CommitReconciliationStatus.RolledBackRecovered, reconciled.Status);
             using var fresh = new DispatchStore(f.Files, create: false, readOnly: true);
             Assert.Null(fresh.ReadEvidence(1));
@@ -1390,7 +1392,8 @@ public sealed class LeaseTests
                     ? (SQLitePCL.raw.SQLITE_IOERR, SQLitePCL.raw.SQLITE_IOERR, "lost-ack",
                         PostHookCommitSimulation.LostAckAfterCommit)
                     : null);
-            using var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(start), hooks: hooks);
+            using var guard = DispatchService.Acquire(f.Files);
+            using var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(start), hooks: hooks, guard: guard);
             Assert.Equal("claimed", store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry).Status);
             Assert.True(store.Start(1, start, TimeSpan.FromMinutes(1), Expiry));
             Assert.Equal("uncertain-commit", Assert.Throws<ProtocolException>(() => store.Complete(1, start, evidence, Expiry)).Message);
@@ -1403,7 +1406,7 @@ public sealed class LeaseTests
                 cmd.ExecuteNonQuery();
             }
 
-            var reconciled = DispatchStore.ReconcileUncertainCompletion(f.Files, 1, evidence, start, new FixtureClock(start));
+            var reconciled = DispatchStore.ReconcileUncertainCompletion(f.Files, 1, evidence, start, new FixtureClock(start), guard: guard);
             Assert.Equal(CommitReconciliationStatus.Ambiguous, reconciled.Status);
         }
 
@@ -1757,7 +1760,8 @@ public sealed class LeaseTests
                     ? (SQLitePCL.raw.SQLITE_IOERR, SQLitePCL.raw.SQLITE_IOERR, "lost-ack",
                         PostHookCommitSimulation.LostAckAfterCommit)
                     : null);
-            using var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(start), hooks: hooks);
+            using var guard = DispatchService.Acquire(f.Files);
+            using var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(start), hooks: hooks, guard: guard);
             Assert.Equal("claimed", store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry).Status);
             Assert.True(store.Start(1, start, TimeSpan.FromMinutes(1), Expiry));
             Assert.Equal("uncertain-commit", Assert.Throws<ProtocolException>(() => store.Complete(1, start, expected, Expiry)).Message);
@@ -1771,7 +1775,7 @@ public sealed class LeaseTests
                 cmd.ExecuteNonQuery();
             }
 
-            var reconciled = DispatchStore.ReconcileUncertainCompletion(f.Files, 1, expected, start, new FixtureClock(start));
+            var reconciled = DispatchStore.ReconcileUncertainCompletion(f.Files, 1, expected, start, new FixtureClock(start), guard: guard);
             Assert.Equal(CommitReconciliationStatus.Ambiguous, reconciled.Status);
 
             // Sticky quarantine blocks fresh API and CLI reads across reopen/restart, and Claim returns duplicate (no retry).
@@ -1782,7 +1786,7 @@ public sealed class LeaseTests
                 Assert.Equal(1, DispatchCli.Run(["evidence", f.Root, "1"], cliOut));
                 Assert.Equal("blocked: evidence-quarantined", cliOut.ToString().Trim());
             }
-            using (var rw = new DispatchStore(f.Files, create: false, time: new FixtureClock(start)))
+            using (var rw = new DispatchStore(f.Files, create: false, time: new FixtureClock(start), guard: guard))
                 Assert.Equal(new DispatchResult("duplicate", 1), rw.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry));
         }
 
@@ -1794,7 +1798,8 @@ public sealed class LeaseTests
                     ? (SQLitePCL.raw.SQLITE_IOERR, SQLitePCL.raw.SQLITE_IOERR, "lost-ack",
                         PostHookCommitSimulation.LostAckAfterCommit)
                     : null);
-            using var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(start), hooks: hooks);
+            using var guard = DispatchService.Acquire(f.Files);
+            using var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(start), hooks: hooks, guard: guard);
             Assert.Equal("claimed", store.Claim(new("a", "a"), start, TimeSpan.FromMinutes(1), Expiry).Status);
             Assert.True(store.Start(1, start, TimeSpan.FromMinutes(1), Expiry));
             Assert.Equal("uncertain-commit", Assert.Throws<ProtocolException>(() => store.Complete(1, start, expected, Expiry)).Message);
@@ -1814,7 +1819,7 @@ public sealed class LeaseTests
                 cmd.ExecuteNonQuery();
             }
 
-            var reconciled = DispatchStore.ReconcileUncertainCompletion(f.Files, 1, expected, start, new FixtureClock(start));
+            var reconciled = DispatchStore.ReconcileUncertainCompletion(f.Files, 1, expected, start, new FixtureClock(start), guard: guard);
             Assert.Equal(CommitReconciliationStatus.Ambiguous, reconciled.Status);
             using (var admin = OpenAdmin(f))
             using (var count = admin.CreateCommand())
@@ -2466,28 +2471,46 @@ public sealed class LeaseTests
                 Assert.Throws<ProtocolException>(() => store.Claim(new("a", "a"), now, TimeSpan.FromMinutes(1), Expiry)).Message);
         }
 
-        // 4. Same-process legitimate in-flight finalization is NOT preempted by Observe.
+        // 4. Same-process legitimate in-flight finalization is NOT preempted by Observe;
+        //    competing unguarded read-write stores fail closed with dispatcher-busy, and read-only observation works.
         using (var f3 = new SyntheticFixture())
         {
             var observedDuringFinalize = false;
             DispatchResult? duringResult = null;
+            DispatchResult? readOnlyDuring = null;
+            string? competingError = null;
+            using var guard = DispatchService.Acquire(f3.Files);
+            DispatchStore? store = null;
             var hooks = new DispatchStoreHooks(AfterFirstCommitBeforeFinalize: op =>
             {
                 if (op == "start")
                 {
                     observedDuringFinalize = true;
-                    using var observer = new DispatchStore(f3.Files, create: false, time: new FixtureClock(now));
-                    duringResult = observer.Observe(now);
+                    duringResult = store!.Observe(now);
+                    try
+                    {
+                        using var competing = new DispatchStore(f3.Files, create: false, time: new FixtureClock(now));
+                    }
+                    catch (ProtocolException ex)
+                    {
+                        competingError = ex.Message;
+                    }
+                    using var ro = new DispatchStore(f3.Files, create: false, readOnly: true, time: new FixtureClock(now));
+                    readOnlyDuring = ro.Observe(now);
                 }
             });
-            using var guard = DispatchService.Acquire(f3.Files);
-            using var store = new DispatchStore(f3.Files, create: true, time: new FixtureClock(now), hooks: hooks, guard: guard);
-            Assert.Equal("claimed", store.Claim(new("a", "a"), now, TimeSpan.FromMinutes(1), Expiry).Status);
-            Assert.True(store.Start(1, now, TimeSpan.FromMinutes(1), Expiry));
-            Assert.True(observedDuringFinalize);
-            Assert.Equal(new DispatchResult("dispatcher-busy", 1), duringResult);
-            Assert.True(store.Complete(1, now, DispatchEvidence.FromResult(new FakeExecutor().Execute()), Expiry));
-            Assert.NotNull(store.ReadEvidence(1));
+            store = new DispatchStore(f3.Files, create: true, time: new FixtureClock(now), hooks: hooks, guard: guard);
+            using (store)
+            {
+                Assert.Equal("claimed", store.Claim(new("a", "a"), now, TimeSpan.FromMinutes(1), Expiry).Status);
+                Assert.True(store.Start(1, now, TimeSpan.FromMinutes(1), Expiry));
+                Assert.True(observedDuringFinalize);
+                Assert.Equal(new DispatchResult("dispatcher-busy", 1), duringResult);
+                Assert.Equal("dispatcher-busy", competingError);
+                Assert.Equal(new DispatchResult("dispatcher-busy", 1), readOnlyDuring);
+                Assert.True(store.Complete(1, now, DispatchEvidence.FromResult(new FakeExecutor().Execute()), Expiry));
+                Assert.NotNull(store.ReadEvidence(1));
+            }
         }
 
         // 5. Orphaned running + high_water_pending = 1 with valid remaining lease recovers immediately via Claim and RunOnceAsync (0 invocations).

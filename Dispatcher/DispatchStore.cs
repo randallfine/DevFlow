@@ -138,6 +138,8 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
 
     private readonly OwnerFiles files;
     private readonly string ledgerPath;
+    private readonly bool readOnly;
+    private readonly DispatchGuard? ownedGuard;
     private readonly DispatchGuard? guard;
     private readonly SqliteConnection db;
     private readonly TimeProvider? time;
@@ -152,28 +154,45 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         Func<byte[], string, byte[]>? normalize = null, DispatchStoreHooks? hooks = null, DispatchGuard? guard = null)
     {
         this.files = files;
+        this.readOnly = readOnly;
         ledgerPath = DispatchGuard.CanonicalPath(files);
-        this.guard = guard;
         if (guard is not null)
             Contract.Require(guard.VerifyFor(ledgerPath), "dispatch-guard-invalid");
+        if (!readOnly && guard is null)
+        {
+            ownedGuard = DispatchGuard.Acquire(files);
+            this.guard = ownedGuard;
+        }
+        else
+        {
+            this.guard = guard;
+        }
         this.time = time;
         this.normalize = normalize ?? ((bytes, outcome) => OutboxEvidence.Normalize(bytes, outcome));
         this.hooks = hooks;
         _ = Provider.Value;
-        if (create)
+        try
         {
-            using var initial = files.OpenStateFile("dispatcher.db", FileShare.ReadWrite);
+            if (create)
+            {
+                using var initial = files.OpenStateFile("dispatcher.db", FileShare.ReadWrite);
+            }
+            foreach (var sidecar in new[] { "dispatcher.db-journal", "dispatcher.db-wal", "dispatcher.db-shm" })
+                files.StatePath(sidecar);
+            db = new(new SqliteConnectionStringBuilder
+            {
+                DataSource = files.StatePath("dispatcher.db"),
+                Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWrite,
+                Cache = hooks?.SharedCache == true ? SqliteCacheMode.Shared : SqliteCacheMode.Default,
+                Pooling = false,
+                DefaultTimeout = 3
+            }.ToString());
         }
-        foreach (var sidecar in new[] { "dispatcher.db-journal", "dispatcher.db-wal", "dispatcher.db-shm" })
-            files.StatePath(sidecar);
-        db = new(new SqliteConnectionStringBuilder
+        catch
         {
-            DataSource = files.StatePath("dispatcher.db"),
-            Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWrite,
-            Cache = hooks?.SharedCache == true ? SqliteCacheMode.Shared : SqliteCacheMode.Default,
-            Pooling = false,
-            DefaultTimeout = 3
-        }.ToString());
+            ownedGuard?.Dispose();
+            throw;
+        }
         try
         {
             db.Open();
@@ -185,6 +204,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         catch
         {
             PoisonAndClose();
+            ownedGuard?.Dispose();
             throw;
         }
     }
@@ -204,88 +224,116 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         DateTimeOffset now,
         TimeProvider? time = null,
         byte[]? diagnosticOnRollback = null,
-        DispatchStoreHooks? hooks = null)
+        DispatchStoreHooks? hooks = null,
+        DispatchGuard? guard = null)
     {
-        var expectedSafe = OutboxEvidence.Normalize(expectedEvidence, "qa-ready");
-        var expectedSha256 = ProtocolJson.Digest(expectedSafe);
-        string? quarantineReason = null;
+        var canonicalLedgerPath = DispatchGuard.CanonicalPath(files);
+        DispatchGuard? tempGuard = null;
+        DispatchGuard activeGuard;
+        if (guard is not null)
+        {
+            if (!guard.VerifyFor(canonicalLedgerPath))
+                return new(CommitReconciliationStatus.Ambiguous);
+            activeGuard = guard;
+        }
+        else
+        {
+            tempGuard = DispatchGuard.TryAcquire(files);
+            if (tempGuard is null || !tempGuard.VerifyFor(canonicalLedgerPath))
+            {
+                tempGuard?.Dispose();
+                return new(CommitReconciliationStatus.Ambiguous);
+            }
+            activeGuard = tempGuard;
+        }
+
         try
         {
-            AttemptRow? durable;
-            bool hasOutbox;
-            OutboxEntry? verifiedEvidence;
-
-            using (var ro = new DispatchStore(files, create: false, readOnly: true, time: time, hooks: hooks))
+            var expectedSafe = OutboxEvidence.Normalize(expectedEvidence, "qa-ready");
+            var expectedSha256 = ProtocolJson.Digest(expectedSafe);
+            string? quarantineReason = null;
+            try
             {
-                if (!ro.IsAutocommit)
-                    return new(CommitReconciliationStatus.Ambiguous);
+                AttemptRow? durable;
+                bool hasOutbox;
+                OutboxEntry? verifiedEvidence;
 
-                using (var snap = ro.BeginReadSnapshot("reconcile-read"))
+                using (var ro = new DispatchStore(files, create: false, readOnly: true, time: time, hooks: hooks))
                 {
-                    if (ro.TableExists(snap, "evidence_quarantine") &&
-                        ro.ExecuteScalarLong(snap, "SELECT 1 FROM evidence_quarantine WHERE fence = $fence LIMIT 1;",
-                            ("$fence", fence)) is not null)
-                    {
-                        return new(CommitReconciliationStatus.Ambiguous);
-                    }
-
-                    durable = ro.ReadAttempt(snap, fence);
-                    if (durable is null)
+                    if (!ro.IsAutocommit)
                         return new(CommitReconciliationStatus.Ambiguous);
 
-                    hasOutbox = ro.HasOutboxRow(snap, fence);
-                }
+                    using (var snap = ro.BeginReadSnapshot("reconcile-read"))
+                    {
+                        if (ro.TableExists(snap, "evidence_quarantine") &&
+                            ro.ExecuteScalarLong(snap, "SELECT 1 FROM evidence_quarantine WHERE fence = $fence LIMIT 1;",
+                                ("$fence", fence)) is not null)
+                        {
+                            return new(CommitReconciliationStatus.Ambiguous);
+                        }
 
-                if (durable.State == "qa-ready")
-                {
-                    try
-                    {
-                        verifiedEvidence = ro.ReadEvidence(fence);
+                        durable = ro.ReadAttempt(snap, fence);
+                        if (durable is null)
+                            return new(CommitReconciliationStatus.Ambiguous);
+
+                        hasOutbox = ro.HasOutboxRow(snap, fence);
                     }
-                    catch (ProtocolException ex) when (ex.Message == "evidence-quarantined")
+
+                    if (durable.State == "qa-ready")
                     {
-                        return new(CommitReconciliationStatus.Ambiguous);
-                    }
-                    catch (ProtocolException)
-                    {
-                        quarantineReason = "state-outbox-inconsistent";
+                        try
+                        {
+                            verifiedEvidence = ro.ReadEvidence(fence);
+                        }
+                        catch (ProtocolException ex) when (ex.Message == "evidence-quarantined")
+                        {
+                            return new(CommitReconciliationStatus.Ambiguous);
+                        }
+                        catch (ProtocolException)
+                        {
+                            quarantineReason = "state-outbox-inconsistent";
+                            goto Quarantine;
+                        }
+
+                        if (verifiedEvidence is not null && verifiedEvidence.Body.AsSpan().SequenceEqual(expectedSafe))
+                            return new(CommitReconciliationStatus.CommittedVerified, verifiedEvidence);
+
+                        quarantineReason = verifiedEvidence is null ? "state-outbox-inconsistent" : "payload-mismatch";
                         goto Quarantine;
                     }
 
-                    if (verifiedEvidence is not null && verifiedEvidence.Body.AsSpan().SequenceEqual(expectedSafe))
-                        return new(CommitReconciliationStatus.CommittedVerified, verifiedEvidence);
-
-                    quarantineReason = verifiedEvidence is null ? "state-outbox-inconsistent" : "payload-mismatch";
-                    goto Quarantine;
+                    if (durable.State is not ("running" or "recovery-required") || hasOutbox)
+                    {
+                        quarantineReason = hasOutbox ? "state-outbox-inconsistent" : "uncertain-commit-ambiguous";
+                        goto Quarantine;
+                    }
                 }
 
-                if (durable.State is not ("running" or "recovery-required") || hasOutbox)
+                using (var rw = new DispatchStore(files, create: false, readOnly: false, time: time, hooks: hooks, guard: activeGuard))
                 {
-                    quarantineReason = hasOutbox ? "state-outbox-inconsistent" : "uncertain-commit-ambiguous";
-                    goto Quarantine;
+                    _ = rw.RequireRecovery(fence, now, diagnosticOnRollback);
+                    var postAttempt = rw.ReadAttempt(null, fence);
+                    var postEvidence = rw.ReadEvidence(fence);
+                    var postOutbox = rw.HasOutboxRow(null, fence);
+                    if (postAttempt is { State: "recovery-required" } && postEvidence is null && !postOutbox)
+                        return new(CommitReconciliationStatus.RolledBackRecovered);
+                    quarantineReason = "state-outbox-inconsistent";
                 }
             }
-
-            using (var rw = new DispatchStore(files, create: false, readOnly: false, time: time, hooks: hooks))
+            catch
             {
-                _ = rw.RequireRecovery(fence, now, diagnosticOnRollback);
-                var postAttempt = rw.ReadAttempt(null, fence);
-                var postEvidence = rw.ReadEvidence(fence);
-                var postOutbox = rw.HasOutboxRow(null, fence);
-                if (postAttempt is { State: "recovery-required" } && postEvidence is null && !postOutbox)
-                    return new(CommitReconciliationStatus.RolledBackRecovered);
-                quarantineReason = "state-outbox-inconsistent";
+                quarantineReason ??= "uncertain-commit-ambiguous";
             }
-        }
-        catch
-        {
-            quarantineReason ??= "uncertain-commit-ambiguous";
-        }
 
-    Quarantine:
-        if (quarantineReason is not null)
-            TryQuarantine(files, fence, quarantineReason, expectedSha256, now, time, hooks);
-        return new(CommitReconciliationStatus.Ambiguous);
+        Quarantine:
+            if (quarantineReason is not null)
+                TryQuarantine(files, fence, quarantineReason, expectedSha256, now, time, hooks, activeGuard);
+            return new(CommitReconciliationStatus.Ambiguous);
+        }
+        finally
+        {
+            tempGuard?.Dispose();
+        }
     }
 
     private static void TryQuarantine(
@@ -295,11 +343,14 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         string expectedSha256,
         DateTimeOffset now,
         TimeProvider? time,
-        DispatchStoreHooks? hooks)
+        DispatchStoreHooks? hooks,
+        DispatchGuard guard)
     {
         try
         {
-            using var rw = new DispatchStore(files, create: false, readOnly: false, time: time, hooks: hooks);
+            if (!guard.VerifyFor(DispatchGuard.CanonicalPath(files)))
+                return;
+            using var rw = new DispatchStore(files, create: false, readOnly: false, time: time, hooks: hooks, guard: guard);
             using var tx = rw.BeginImmediate("quarantine-evidence", null, CancellationToken.None);
             var obs = rw.ObserveTime(now, fence, null);
             if (!rw.TableExists(tx, "evidence_quarantine"))
@@ -329,22 +380,8 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
 
     private void VerifyGuard()
     {
-        if (guard is not null)
-            Contract.Require(guard.VerifyFor(ledgerPath), "dispatch-guard-invalid");
-    }
-
-    private DispatchGuard? AcquireGuardForObservation(out bool hasVerifiedGuard)
-    {
-        if (guard is not null)
-        {
-            Contract.Require(guard.VerifyFor(ledgerPath), "dispatch-guard-invalid");
-            hasVerifiedGuard = true;
-            return null;
-        }
-
-        var tempGuard = DispatchGuard.TryAcquire(files);
-        hasVerifiedGuard = tempGuard is not null && tempGuard.VerifyFor(ledgerPath);
-        return tempGuard;
+        Contract.Require(!readOnly, "dispatch-store-readonly");
+        Contract.Require(guard is not null && guard.VerifyFor(ledgerPath), "dispatch-guard-invalid");
     }
 
     private void EnsureAutocommitReadable()
@@ -684,13 +721,11 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         EnsureUsable();
         VerifyGuard();
         Contract.Require(lease > TimeSpan.Zero, "invalid-lease");
-        // Acquire dispatch.lock before BEGIN IMMEDIATE to preserve strict lock ordering.
-        using var tempGuard = AcquireGuardForObservation(out var hasVerifiedGuard);
         using var tx = BeginImmediate("claim", grantExpiry, CancellationToken.None);
         var obs = ObserveTime(now, null, null);
         if (obs.Regressed)
             throw new ProtocolException("clock-regression");
-        Expire(tx, obs.EffectiveTicks, hasVerifiedGuard);
+        Expire(tx, obs.EffectiveTicks, hasVerifiedGuard: true);
 
         var matches = QueryRows(tx,
             "SELECT fence, task_key, state FROM attempts WHERE logical_key = $logical;",
@@ -1360,12 +1395,19 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     public DispatchResult? Observe(DateTimeOffset now)
     {
         EnsureUsable();
+        if (readOnly)
+        {
+            EnsureAutocommitReadable();
+            using var snap = BeginReadSnapshot("observe-readonly");
+            if (!TableExists(snap, "attempts"))
+                return null;
+            return Active(snap);
+        }
+
         VerifyGuard();
-        // Acquire dispatch.lock before BEGIN IMMEDIATE to preserve strict lock ordering.
-        using var tempGuard = AcquireGuardForObservation(out var hasVerifiedGuard);
         using var tx = BeginImmediate("observe", null, CancellationToken.None);
         var obs = ObserveTime(now, null, null);
-        Expire(tx, obs.EffectiveTicks, hasVerifiedGuard);
+        Expire(tx, obs.EffectiveTicks, hasVerifiedGuard: true);
         var active = Active(tx);
         CommitPlain(tx);
         return active;
@@ -1637,6 +1679,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     private void FollowUpTransition(string operation, long fence, string from, string to, long ticks)
     {
         EnsureUsable();
+        VerifyGuard();
         using var tx = BeginImmediate(operation, null, CancellationToken.None);
         var attempt = ReadAttempt(tx, fence);
         var effectiveTicks = attempt?.LastObservedUtcTicks is { } persisted && persisted > ticks ? persisted : ticks;
@@ -1938,8 +1981,11 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         ExecuteNonQuery(tx, "INSERT INTO history (fence, state, at_utc_ms) VALUES ($fence, $state, $time);",
             ("$fence", fence), ("$state", state), ("$time", ToLegacyUnixMs(nowTicks)));
 
-    private ImmediateTransaction BeginImmediate(string operation, DateTimeOffset? deadline, CancellationToken cancellationToken) =>
-        BeginTransaction(operation, "BEGIN IMMEDIATE;", deadline, cancellationToken);
+    private ImmediateTransaction BeginImmediate(string operation, DateTimeOffset? deadline, CancellationToken cancellationToken)
+    {
+        VerifyGuard();
+        return BeginTransaction(operation, "BEGIN IMMEDIATE;", deadline, cancellationToken);
+    }
 
     private ImmediateTransaction BeginReadSnapshot(string operation) =>
         BeginTransaction(operation, "BEGIN DEFERRED;", null, CancellationToken.None);
@@ -2288,18 +2334,24 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
 
     public void Dispose()
     {
-        if (poisoned)
-            return;
         try
         {
-            if (db.Handle is { IsInvalid: false, IsClosed: false } handle)
+            if (!poisoned && db.Handle is { IsInvalid: false, IsClosed: false } handle)
                 raw.sqlite3_commit_hook(handle, null, null);
         }
         catch
         {
             // Dispose still completes.
         }
-        db.Dispose();
+        try
+        {
+            if (!poisoned)
+                db.Dispose();
+        }
+        finally
+        {
+            ownedGuard?.Dispose();
+        }
     }
 
     private enum CommitGateStatus

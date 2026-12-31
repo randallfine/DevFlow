@@ -107,11 +107,11 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
         }
 
         var afterStart = MaxObserved(postPreflight, store.GetHighWater(fence));
-        return await Execute(store, fence, current.Review, current.Review?.Timeout ?? limits.DefaultTimeout, expiry,
+        return await Execute(store, guard, fence, current.Review, current.Review?.Timeout ?? limits.DefaultTimeout, expiry,
             afterStart, cancellationToken);
     }
 
-    private async Task<DispatchResult> Execute(IDispatchStore store, long fence, ApprovedReview? review,
+    private async Task<DispatchResult> Execute(IDispatchStore store, DispatchGuard guard, long fence, ApprovedReview? review,
         TimeSpan approvedTimeout, DateTimeOffset expiry, DateTimeOffset initialObserved, CancellationToken cancellationToken)
     {
         var lastObserved = initialObserved;
@@ -250,7 +250,7 @@ internal sealed class DispatchService(OwnerFiles files, IEnvelopeSource source, 
                 byte[]? diag = result.Mock is { MockInvocations: 1 }
                     ? ProtocolJson.Write(CodexMockEvidence.Failed(cancellationToken.IsCancellationRequested ? "cancelled" : "timed-out", 1))
                     : null;
-                var reconciled = DispatchStore.ReconcileUncertainCompletion(files, fence, evidence, lastObserved, time, diag);
+                var reconciled = DispatchStore.ReconcileUncertainCompletion(files, fence, evidence, lastObserved, time, diag, guard: guard);
                 if (reconciled.Status == CommitReconciliationStatus.CommittedVerified)
                     return new("qa-ready", fence);
                 if (reconciled.Status == CommitReconciliationStatus.RolledBackRecovered)
