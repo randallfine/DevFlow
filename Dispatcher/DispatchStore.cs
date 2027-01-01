@@ -110,7 +110,10 @@ internal sealed record DispatchStoreHooks(
     bool SharedCache = false,
     TimeSpan? BusyTimeout = null,
     int? MaxBusyRetries = null,
-    Action<string>? AfterUncertainFinalizeBeforeRecovery = null);
+    Action<string>? AfterUncertainFinalizeBeforeRecovery = null,
+    Action? InitializeProvider = null,
+    Action? AfterReadOnlyPrecheck = null,
+    Action? AfterReadOnlyOpen = null);
 
 internal interface IDispatchStore
 {
@@ -141,7 +144,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     private readonly bool readOnly;
     private readonly DispatchGuard? ownedGuard;
     private readonly DispatchGuard? guard;
-    private readonly SqliteConnection db;
+    private readonly SqliteConnection? db;
     private readonly TimeProvider? time;
     private readonly Func<byte[], string, byte[]> normalize;
     private readonly DispatchStoreHooks? hooks;
@@ -168,44 +171,54 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         {
             this.guard = guard;
         }
-        this.time = time;
-        this.normalize = normalize ?? ((bytes, outcome) => OutboxEvidence.Normalize(bytes, outcome));
-        this.hooks = hooks;
-        _ = Provider.Value;
         try
         {
+            this.time = time;
+            this.normalize = normalize ?? ((bytes, outcome) => OutboxEvidence.Normalize(bytes, outcome));
+            this.hooks = hooks;
+            if (hooks?.InitializeProvider is { } initProvider)
+                initProvider();
+            else
+                _ = Provider.Value;
+            if (readOnly)
+            {
+                ReadOnlyNoWalVfs.EnsureRegistered();
+                ReadOnlyNoWalVfs.ValidateBeforeOpen(files);
+                hooks?.AfterReadOnlyPrecheck?.Invoke();
+            }
             if (create)
             {
                 using var initial = files.OpenStateFile("dispatcher.db", FileShare.ReadWrite);
             }
             foreach (var sidecar in new[] { "dispatcher.db-journal", "dispatcher.db-wal", "dispatcher.db-shm" })
                 files.StatePath(sidecar);
-            db = new(new SqliteConnectionStringBuilder
+            var dbPath = files.StatePath("dispatcher.db");
+            var connBuilder = new SqliteConnectionStringBuilder
             {
-                DataSource = files.StatePath("dispatcher.db"),
+                DataSource = readOnly ? ReadOnlyNoWalVfs.BuildReadOnlyUri(dbPath) : dbPath,
                 Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWrite,
                 Cache = hooks?.SharedCache == true ? SqliteCacheMode.Shared : SqliteCacheMode.Default,
                 Pooling = false,
                 DefaultTimeout = 3
-            }.ToString());
-        }
-        catch
-        {
-            ownedGuard?.Dispose();
-            throw;
-        }
-        try
-        {
+            };
+            db = new(connBuilder.ToString());
+            if (readOnly)
+                ReadOnlyNoWalVfs.ClearLastViolation();
             db.Open();
+            if (readOnly)
+                hooks?.AfterReadOnlyOpen?.Invoke();
             raw.sqlite3_busy_timeout(RequireHandle(), 0);
             ExecuteNonQuery(null, "PRAGMA foreign_keys = ON;");
             if (!readOnly)
                 EnsureSchema(create);
         }
-        catch
+        catch (Exception ex)
         {
+            var violation = readOnly ? ReadOnlyNoWalVfs.ConsumeLastViolation() : null;
             PoisonAndClose();
             ownedGuard?.Dispose();
+            if (violation is not null && ex is not ProtocolException)
+                throw new ProtocolException(violation);
             throw;
         }
     }
@@ -213,7 +226,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     internal bool IsPoisoned => poisoned;
 
     internal bool IsAutocommit =>
-        !poisoned && db.Handle is { IsInvalid: false, IsClosed: false } handle && raw.sqlite3_get_autocommit(handle) != 0;
+        !poisoned && db?.Handle is { IsInvalid: false, IsClosed: false } handle && raw.sqlite3_get_autocommit(handle) != 0;
 
     public DateTimeOffset? GetHighWater(long fence) =>
         highWaterTicks.TryGetValue(fence, out var ticks) ? new DateTimeOffset(ticks, TimeSpan.Zero) : null;
@@ -321,6 +334,11 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
                     quarantineReason = "state-outbox-inconsistent";
                 }
             }
+            catch (ProtocolException ex) when (ex.Message is "wal-mode-unsupported" or "journal-state-unsafe")
+            {
+                // Never open a read-write store or attempt quarantine writes on a WAL or unsafe-journal ledger.
+                return new(CommitReconciliationStatus.Ambiguous);
+            }
             catch
             {
                 quarantineReason ??= "uncertain-commit-ambiguous";
@@ -351,6 +369,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         {
             if (!guard.VerifyFor(DispatchGuard.CanonicalPath(files)))
                 return;
+            ReadOnlyNoWalVfs.ValidateBeforeOpen(files);
             using var rw = new DispatchStore(files, create: false, readOnly: false, time: time, hooks: hooks, guard: guard);
             using var tx = rw.BeginImmediate("quarantine-evidence", null, CancellationToken.None);
             var obs = rw.ObserveTime(now, fence, null);
@@ -395,6 +414,8 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     {
         poisoned = true;
         activeTxId = 0;
+        if (db is null)
+            return;
         try
         {
             if (db.Handle is { IsInvalid: false, IsClosed: false } handle)
@@ -2011,7 +2032,11 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
 
         while (true)
         {
+            if (readOnly)
+                ReadOnlyNoWalVfs.ClearLastViolation();
             var rc = raw.sqlite3_exec(handle, beginSql);
+            if (readOnly && ReadOnlyNoWalVfs.ConsumeLastViolation() is { } beginViolation)
+                throw new ProtocolException(beginViolation);
             if (rc == raw.SQLITE_OK)
             {
                 if (handle.IsInvalid || handle.IsClosed || raw.sqlite3_get_autocommit(handle) != 0)
@@ -2060,7 +2085,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
             tx.Id != activeTxId ||
             tx.IsCompleted ||
             tx.IsLost ||
-            !ReferenceEquals(db.Handle, tx.Handle) ||
+            !ReferenceEquals(db?.Handle, tx.Handle) ||
             tx.Handle.IsInvalid ||
             tx.Handle.IsClosed ||
             raw.sqlite3_get_autocommit(tx.Handle) != 0)
@@ -2109,7 +2134,14 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
             else
                 EnsureAutocommitReadable();
 
+            if (readOnly)
+                ReadOnlyNoWalVfs.ClearLastViolation();
             var rc = raw.sqlite3_prepare_v2(handle, sql, out var stmt);
+            if (readOnly && ReadOnlyNoWalVfs.ConsumeLastViolation() is { } prepareViolation)
+            {
+                stmt?.Dispose();
+                throw new ProtocolException(prepareViolation);
+            }
             if (rc != raw.SQLITE_OK)
             {
                 stmt?.Dispose();
@@ -2128,7 +2160,11 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
                 BindParameters(handle, stmt, parameters);
                 if (tx is not null)
                     VerifyTransactionOwnership(tx);
+                if (readOnly)
+                    ReadOnlyNoWalVfs.ClearLastViolation();
                 var stepRc = raw.sqlite3_step(stmt);
+                if (readOnly && ReadOnlyNoWalVfs.ConsumeLastViolation() is { } stepViolation)
+                    throw new ProtocolException(stepViolation);
                 if (IsRetryableLock(stepRc))
                 {
                     var ext = raw.sqlite3_extended_errcode(handle);
@@ -2184,7 +2220,14 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
             else
                 EnsureAutocommitReadable();
 
+            if (readOnly)
+                ReadOnlyNoWalVfs.ClearLastViolation();
             var rc = raw.sqlite3_prepare_v2(handle, sql, out var stmt);
+            if (readOnly && ReadOnlyNoWalVfs.ConsumeLastViolation() is { } prepareViolation)
+            {
+                stmt?.Dispose();
+                throw new ProtocolException(prepareViolation);
+            }
             if (rc != raw.SQLITE_OK)
             {
                 stmt?.Dispose();
@@ -2203,7 +2246,11 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
                 BindParameters(handle, stmt, parameters);
                 if (tx is not null)
                     VerifyTransactionOwnership(tx);
+                if (readOnly)
+                    ReadOnlyNoWalVfs.ClearLastViolation();
                 var (_, stepRc, _) = step(stmt);
+                if (readOnly && ReadOnlyNoWalVfs.ConsumeLastViolation() is { } stepViolation)
+                    throw new ProtocolException(stepViolation);
                 if (stepRc == raw.SQLITE_DONE)
                     return resultSelector(stmt);
 
@@ -2328,7 +2375,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     private sqlite3 RequireHandle()
     {
         EnsureUsable();
-        return db.Handle is { IsInvalid: false, IsClosed: false } handle
+        return db?.Handle is { IsInvalid: false, IsClosed: false } handle
             ? handle
             : throw new InvalidOperationException("sqlite-handle-unavailable");
     }
@@ -2337,7 +2384,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
     {
         try
         {
-            if (!poisoned && db.Handle is { IsInvalid: false, IsClosed: false } handle)
+            if (!poisoned && db?.Handle is { IsInvalid: false, IsClosed: false } handle)
                 raw.sqlite3_commit_hook(handle, null, null);
         }
         catch
@@ -2347,7 +2394,7 @@ internal sealed class DispatchStore : IDispatchStore, IDisposable
         try
         {
             if (!poisoned)
-                db.Dispose();
+                db?.Dispose();
         }
         finally
         {
