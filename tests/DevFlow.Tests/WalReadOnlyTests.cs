@@ -470,6 +470,106 @@ public sealed class WalReadOnlyTests
         Assert.NotNull(reacquired);
     }
 
+    [Fact]
+    public void ReconcileUncertainCompletionFailsClosedOnRoToRwWalSwitchWithoutMutationOrQuarantine()
+    {
+        using var f = new SyntheticFixture();
+        CreateRollbackLedgerWithRunning(f);
+        var evidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+        var dbPath = f.Files.StatePath("dispatcher.db");
+        TreeEntrySnapshot[]? afterSwitch = null;
+
+        var hooks = new DispatchStoreHooks(AfterReconcileReadBeforeWrite: () =>
+        {
+            // External writer ignores dispatch.lock and converts to WAL strictly between ro.Dispose() and rw.Open().
+            SwitchToWalViaExternalProcess(dbPath,
+                "INSERT INTO history (fence, state, at_utc_ms) VALUES (1, 'heartbeat', 55555);",
+                keepWalOpen: true);
+            afterSwitch = SnapshotTree(f.Root);
+        });
+
+        var result = DispatchStore.ReconcileUncertainCompletion(f.Files, 1, evidence, BaseTime.AddSeconds(5), hooks: hooks);
+        Assert.Equal(CommitReconciliationStatus.Ambiguous, result.Status);
+        Assert.Null(result.Evidence);
+        Assert.NotNull(afterSwitch);
+        var afterReturn = SnapshotTree(f.Root);
+        Assert.Equal(
+            afterSwitch.Where(e => e.RelativePath != "dispatch.lock"),
+            afterReturn.Where(e => e.RelativePath != "dispatch.lock"));
+        var lockBefore = afterSwitch.Single(e => e.RelativePath == "dispatch.lock");
+        var lockAfter = afterReturn.Single(e => e.RelativePath == "dispatch.lock");
+        Assert.Equal(lockBefore.Size, lockAfter.Size);
+        Assert.Equal(lockBefore.LastWriteUtcTicks, lockAfter.LastWriteUtcTicks);
+        using (var reacquired = DispatchGuard.TryAcquire(f.Files))
+            Assert.NotNull(reacquired);
+
+        // External writer continues unaffected.
+        SwitchToWalViaExternalProcess(dbPath,
+            "INSERT INTO history (fence, state, at_utc_ms) VALUES (1, 'heartbeat', 55556);",
+            keepWalOpen: true);
+    }
+
+    [Fact]
+    public void ReconcileUncertainFinalizationFailsClosedOnRoToRwWalSwitchWithoutMutation()
+    {
+        using var f = new SyntheticFixture();
+        var dbPath = f.Files.StatePath("dispatcher.db");
+        TreeEntrySnapshot[]? afterSwitch = null;
+
+        var hooks = new DispatchStoreHooks(
+            SimulatePostHookCommitFailure: op => op == "start-finalize"
+                ? (SQLitePCL.raw.SQLITE_IOERR, SQLitePCL.raw.SQLITE_IOERR, "lost-ack",
+                    PostHookCommitSimulation.LostAckAfterCommit)
+                : null,
+            AfterReconcileReadBeforeWrite: () =>
+            {
+                SwitchToWalViaExternalProcess(dbPath,
+                    "INSERT INTO history (fence, state, at_utc_ms) VALUES (1, 'heartbeat', 66666);",
+                    keepWalOpen: true);
+                afterSwitch = SnapshotTree(f.Root);
+            });
+
+        using (var store = new DispatchStore(f.Files, create: true, time: new FixtureClock(BaseTime), hooks: hooks))
+        {
+            Assert.Equal("claimed", store.Claim(new("a", "a"), BaseTime, TimeSpan.FromMinutes(5), Expiry).Status);
+            var ex = Assert.Throws<ProtocolException>(() => store.Start(1, BaseTime, TimeSpan.FromMinutes(5), Expiry));
+            Assert.Equal("uncertain-commit", ex.Message);
+            Assert.True(store.IsPoisoned);
+            Assert.NotNull(afterSwitch);
+            Assert.Equal(afterSwitch, SnapshotTree(f.Root));
+        }
+
+        using var reacquired = DispatchGuard.TryAcquire(f.Files);
+        Assert.NotNull(reacquired);
+    }
+
+    [Fact]
+    public void TryQuarantineFailsClosedOnWalSwitchWithoutMutatingOrCheckpointing()
+    {
+        using var f = new SyntheticFixture();
+        CreateRollbackLedgerWithQaReady(f, out var evidence);
+        var dbPath = f.Files.StatePath("dispatcher.db");
+        var wrongEvidence = DispatchEvidence.FromResult(new FakeExecutor().Execute());
+        // Flip a field or use a different payload hash by switching to WAL before rw open in quarantine.
+        SwitchToWalViaExternalProcess(dbPath,
+            "INSERT INTO history (fence, state, at_utc_ms) VALUES (1, 'heartbeat', 44444);",
+            keepWalOpen: true);
+
+        using var guard = DispatchService.Acquire(f.Files);
+        var before = SnapshotTree(f.Root);
+        var ex = Assert.Throws<ProtocolException>(() =>
+            new DispatchStore(f.Files, create: false, readOnly: false, guard: guard));
+        Assert.Equal("wal-mode-unsupported", ex.Message);
+        Assert.Equal(before, SnapshotTree(f.Root));
+
+        // Verify TryQuarantine via ReconcileUncertainCompletion on WAL also stays Ambiguous with zero mutation.
+        var res = DispatchStore.ReconcileUncertainCompletion(f.Files, 1, wrongEvidence, BaseTime.AddSeconds(5), guard: guard);
+        Assert.Equal(CommitReconciliationStatus.Ambiguous, res.Status);
+        Assert.Null(res.Evidence);
+        Assert.Equal(before, SnapshotTree(f.Root));
+        _ = evidence;
+    }
+
     private static void SetPrivate(string path)
     {
         if (!OperatingSystem.IsWindows())

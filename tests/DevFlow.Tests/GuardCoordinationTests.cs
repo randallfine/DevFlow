@@ -496,6 +496,23 @@ public sealed class GuardCoordinationTests
         Assert.All(observedDuring, r => Assert.Equal(new DispatchResult("dispatcher-busy", 1), r));
     }
 
+    [Fact]
+    public void OpenRawCreatesPrivateMode0600DatabaseRegardlessOfUmask()
+    {
+        using var f = new SyntheticFixture();
+        using (var db = OpenRaw(f))
+            Assert.NotNull(db);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var mode = File.GetUnixFileMode(f.Files.StatePath("dispatcher.db"));
+            var shared = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+            Assert.Equal(UnixFileMode.None, mode & shared);
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, mode);
+        }
+    }
+
     private static string? ReadState(SyntheticFixture f, long fence)
     {
         using var db = OpenRaw(f, readOnly: true);
@@ -507,6 +524,10 @@ public sealed class GuardCoordinationTests
 
     private static SqliteConnection OpenRaw(SyntheticFixture f, bool readOnly = false)
     {
+        if (!readOnly && !File.Exists(f.Files.StatePath("dispatcher.db")))
+        {
+            using var created = f.Files.OpenStateFile("dispatcher.db", FileShare.ReadWrite);
+        }
         var db = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = f.Files.StatePath("dispatcher.db"),

@@ -17,6 +17,7 @@ namespace DevFlow.Dispatcher;
 internal static unsafe class ReadOnlyNoWalVfs
 {
     public const string VfsName = "devflow-ro-nowal";
+    public const string ReadWriteVfsName = "devflow-rw-nowal";
 
     private const int SqliteOk = 0;
     private const int SqliteIoErr = 10;
@@ -54,7 +55,11 @@ internal static unsafe class ReadOnlyNoWalVfs
     private static SqliteVfs* customVfs;
     private static SqliteIoMethods* customIoMethods;
     private static byte* customVfsNameUtf8;
+    private static SqliteVfs* customRwVfs;
+    private static SqliteIoMethods* customRwIoMethods;
+    private static byte* customRwVfsNameUtf8;
     private static int realMethodsOffset;
+    private static int fileFlagsOffset;
 
     [ThreadStatic]
     private static string? lastViolation;
@@ -97,7 +102,9 @@ internal static unsafe class ReadOnlyNoWalVfs
 
             baseVfs = existingBase;
             realMethodsOffset = Align8(baseVfs->szOsFile);
+            fileFlagsOffset = realMethodsOffset + IntPtr.Size;
             var wrapperFileSize = realMethodsOffset + IntPtr.Size;
+            var wrapperRwFileSize = fileFlagsOffset + sizeof(int);
 
             var nameBytes = Encoding.UTF8.GetBytes(VfsName + "\0");
             customVfsNameUtf8 = (byte*)NativeMemory.Alloc((nuint)nameBytes.Length);
@@ -145,6 +152,54 @@ internal static unsafe class ReadOnlyNoWalVfs
             if (rc != SqliteOk)
                 throw new ProtocolException("journal-state-unsafe");
 
+            // Private, non-default read-write no-WAL VFS (allows rollback-journal writes/deletes
+            // while denying WAL/SHM opens, existing sidecar access, SHM methods, mmap, and non-rollback headers).
+            var rwNameBytes = Encoding.UTF8.GetBytes(ReadWriteVfsName + "\0");
+            customRwVfsNameUtf8 = (byte*)NativeMemory.Alloc((nuint)rwNameBytes.Length);
+            rwNameBytes.CopyTo(new Span<byte>(customRwVfsNameUtf8, rwNameBytes.Length));
+
+            customRwIoMethods = (SqliteIoMethods*)NativeMemory.AllocZeroed((nuint)sizeof(SqliteIoMethods));
+            customRwIoMethods->iVersion = 1;
+            customRwIoMethods->xClose = &FileClose;
+            customRwIoMethods->xRead = &FileRwRead;
+            customRwIoMethods->xWrite = &FileRwWrite;
+            customRwIoMethods->xTruncate = &FileRwTruncate;
+            customRwIoMethods->xSync = &FileRwSync;
+            customRwIoMethods->xFileSize = &FileSize;
+            customRwIoMethods->xLock = &FileLock;
+            customRwIoMethods->xUnlock = &FileUnlock;
+            customRwIoMethods->xCheckReservedLock = &FileCheckReservedLock;
+            customRwIoMethods->xFileControl = &FileRwFileControl;
+            customRwIoMethods->xSectorSize = &FileSectorSize;
+            customRwIoMethods->xDeviceCharacteristics = &FileDeviceCharacteristics;
+
+            customRwVfs = (SqliteVfs*)NativeMemory.AllocZeroed((nuint)sizeof(SqliteVfs));
+            customRwVfs->iVersion = Math.Min(baseVfs->iVersion, 3);
+            customRwVfs->szOsFile = wrapperRwFileSize;
+            customRwVfs->mxPathname = baseVfs->mxPathname;
+            customRwVfs->zName = customRwVfsNameUtf8;
+            customRwVfs->pAppData = null;
+            customRwVfs->xOpen = &VfsRwOpen;
+            customRwVfs->xDelete = &VfsRwDelete;
+            customRwVfs->xAccess = &VfsAccess;
+            customRwVfs->xFullPathname = &VfsFullPathname;
+            customRwVfs->xDlOpen = baseVfs->xDlOpen;
+            customRwVfs->xDlError = baseVfs->xDlError;
+            customRwVfs->xDlSym = baseVfs->xDlSym;
+            customRwVfs->xDlClose = baseVfs->xDlClose;
+            customRwVfs->xRandomness = baseVfs->xRandomness;
+            customRwVfs->xSleep = baseVfs->xSleep;
+            customRwVfs->xCurrentTime = baseVfs->xCurrentTime;
+            customRwVfs->xGetLastError = baseVfs->xGetLastError;
+            customRwVfs->xCurrentTimeInt64 = baseVfs->iVersion >= 2 ? baseVfs->xCurrentTimeInt64 : null;
+            customRwVfs->xSetSystemCall = baseVfs->iVersion >= 3 ? baseVfs->xSetSystemCall : null;
+            customRwVfs->xGetSystemCall = baseVfs->iVersion >= 3 ? baseVfs->xGetSystemCall : null;
+            customRwVfs->xNextSystemCall = baseVfs->iVersion >= 3 ? baseVfs->xNextSystemCall : null;
+
+            var rwRc = sqlite3_vfs_register(customRwVfs, 0);
+            if (rwRc != SqliteOk)
+                throw new ProtocolException("journal-state-unsafe");
+
             Volatile.Write(ref registered, true);
         }
     }
@@ -152,7 +207,13 @@ internal static unsafe class ReadOnlyNoWalVfs
     /// <summary>
     /// Builds a SQLite URI that pins the connection to read-only mode and our no-WAL VFS.
     /// </summary>
-    public static string BuildReadOnlyUri(string absolutePath)
+    public static string BuildReadOnlyUri(string absolutePath) =>
+        BuildUri(absolutePath, "ro", VfsName);
+
+    public static string BuildReadWriteNoWalUri(string absolutePath) =>
+        BuildUri(absolutePath, "rw", ReadWriteVfsName);
+
+    private static string BuildUri(string absolutePath, string mode, string vfsName)
     {
         var full = Path.GetFullPath(absolutePath);
         // RFC 3986 percent-encoding suitable for SQLite file: URI paths on POSIX.
@@ -171,8 +232,10 @@ internal static unsafe class ReadOnlyNoWalVfs
                 sb.Append(b.ToString("X2", System.Globalization.CultureInfo.InvariantCulture));
             }
         }
-        sb.Append("?mode=ro&vfs=");
-        sb.Append(VfsName);
+        sb.Append("?mode=");
+        sb.Append(mode);
+        sb.Append("&vfs=");
+        sb.Append(vfsName);
         return sb.ToString();
     }
 
@@ -267,6 +330,136 @@ internal static unsafe class ReadOnlyNoWalVfs
 
     private static void SetRealMethods(SqliteFile* file, SqliteIoMethods* methods) =>
         *(SqliteIoMethods**)((byte*)file + realMethodsOffset) = methods;
+
+    private static int GetFileFlags(SqliteFile* file) =>
+        *(int*)((byte*)file + fileFlagsOffset);
+
+    private static void SetFileFlags(SqliteFile* file, int flags) =>
+        *(int*)((byte*)file + fileFlagsOffset) = flags;
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int VfsRwOpen(SqliteVfs* vfs, byte* zName, SqliteFile* file, int flags, int* pOutFlags)
+    {
+        if ((flags & SqliteOpenWal) != 0 || IsWalOrShmPath(zName))
+        {
+            Interlocked.Increment(ref deniedSidecarOpens);
+            lastViolation = "wal-mode-unsupported";
+            return SqliteCantOpen;
+        }
+
+        var rc = baseVfs->xOpen(baseVfs, zName, file, flags, pOutFlags);
+        if (rc != SqliteOk)
+            return rc;
+
+        var real = file->pMethods;
+        if (real is null)
+            return SqliteCantOpen;
+
+        SetRealMethods(file, real);
+        SetFileFlags(file, flags);
+        file->pMethods = customRwIoMethods;
+        return SqliteOk;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int VfsRwDelete(SqliteVfs* vfs, byte* zName, int syncDir)
+    {
+        if (IsWalOrShmPath(zName))
+        {
+            Interlocked.Increment(ref deniedSidecarOpens);
+            lastViolation = "wal-mode-unsupported";
+            return SqliteReadOnly;
+        }
+        return baseVfs->xDelete(baseVfs, zName, syncDir);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int FileRwRead(SqliteFile* file, void* buf, int iAmt, long iOfst)
+    {
+        var real = GetRealMethods(file);
+        var rc = real->xRead(file, buf, iAmt, iOfst);
+        if (rc != SqliteOk)
+            return rc;
+
+        // Enforce header bytes 18-19 == (1, 1) on the main DB inside the exact buffer SQLite receives.
+        if ((GetFileFlags(file) & SqliteOpenMainDb) != 0 &&
+            iOfst >= 0 && iAmt > 0 && iOfst < 20 && iOfst + iAmt > 18)
+        {
+            var span = new ReadOnlySpan<byte>(buf, iAmt);
+            if (iOfst == 0 && iAmt >= 20)
+            {
+                var violation = InspectHeader(span);
+                if (violation is not null)
+                {
+                    Interlocked.Increment(ref deniedHeaderReads);
+                    lastViolation = violation;
+                    return SqliteIoErrRead;
+                }
+            }
+            else
+            {
+                if (18 >= iOfst && 18 < iOfst + iAmt)
+                {
+                    var writeVer = span[(int)(18 - iOfst)];
+                    if (writeVer == 2)
+                    {
+                        Interlocked.Increment(ref deniedHeaderReads);
+                        lastViolation = "wal-mode-unsupported";
+                        return SqliteIoErrRead;
+                    }
+                    if (writeVer != 1)
+                    {
+                        Interlocked.Increment(ref deniedHeaderReads);
+                        lastViolation = "journal-state-unsafe";
+                        return SqliteIoErrRead;
+                    }
+                }
+                if (19 >= iOfst && 19 < iOfst + iAmt)
+                {
+                    var readVer = span[(int)(19 - iOfst)];
+                    if (readVer == 2)
+                    {
+                        Interlocked.Increment(ref deniedHeaderReads);
+                        lastViolation = "wal-mode-unsupported";
+                        return SqliteIoErrRead;
+                    }
+                    if (readVer != 1)
+                    {
+                        Interlocked.Increment(ref deniedHeaderReads);
+                        lastViolation = "journal-state-unsafe";
+                        return SqliteIoErrRead;
+                    }
+                }
+            }
+        }
+
+        return SqliteOk;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int FileRwWrite(SqliteFile* file, void* buf, int iAmt, long iOfst) =>
+        GetRealMethods(file)->xWrite(file, buf, iAmt, iOfst);
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int FileRwTruncate(SqliteFile* file, long size) =>
+        GetRealMethods(file)->xTruncate(file, size);
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int FileRwSync(SqliteFile* file, int flags) =>
+        GetRealMethods(file)->xSync(file, flags);
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int FileRwFileControl(SqliteFile* file, int op, void* pArg)
+    {
+        // Refuse mmap so every byte SQLite reads from the main DB passes through FileRwRead.
+        if (op == SqliteFcntlMmapSize)
+        {
+            if (pArg is not null)
+                *(long*)pArg = 0;
+            return SqliteNotFound;
+        }
+        return GetRealMethods(file)->xFileControl(file, op, pArg);
+    }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static int VfsOpen(SqliteVfs* vfs, byte* zName, SqliteFile* file, int flags, int* pOutFlags)
